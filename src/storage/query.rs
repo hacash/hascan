@@ -10,6 +10,7 @@ use super::{
 };
 use crate::{HistoryTable, RankCoin};
 
+pub mod receipts;
 mod results;
 
 const TRANSFER_SCOPE: &str = "top_level_declarations";
@@ -121,25 +122,31 @@ impl QueryStore {
         route: &str,
         params: &[(String, String)],
     ) -> Result<QueryReply, StorageError> {
+        if receipts::is_route(route) {
+            return receipts::reply(None, route, params);
+        }
         let tx = self.conn.unchecked_transaction()?;
         let ctx = Snapshot::load(&tx)?;
-        let result = dispatch(&ctx, route, &Params(params));
-        let result = match result {
-            Ok(reply) => reply,
-            Err(Failure::Sql(StorageError::QueryRowTooLarge)) => QueryReply::error(
-                "row_too_large",
-                "a row exceeds the query payload limit",
-                None,
-            ),
-            Err(Failure::Sql(error)) => return Err(error),
-            Err(Failure::Request(message)) => QueryReply::error("bad_request", message, None),
-            Err(Failure::Unavailable(coverage, code, message)) => {
-                QueryReply::error(code, message, Some(*coverage))
-            }
-        };
+        let result = finish(dispatch(&ctx, route, &Params(params)))?;
         tx.commit()?;
         Ok(result)
     }
+}
+
+fn finish(result: QueryResult<QueryReply>) -> Result<QueryReply, StorageError> {
+    Ok(match result {
+        Ok(reply) => reply,
+        Err(Failure::Sql(StorageError::QueryRowTooLarge)) => QueryReply::error(
+            "row_too_large",
+            "a row exceeds the query payload limit",
+            None,
+        ),
+        Err(Failure::Sql(error)) => return Err(error),
+        Err(Failure::Request(message)) => QueryReply::error("bad_request", message, None),
+        Err(Failure::Unavailable(coverage, code, message)) => {
+            QueryReply::error(code, message, Some(*coverage))
+        }
+    })
 }
 
 enum Failure {

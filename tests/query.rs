@@ -475,3 +475,120 @@ fn transfer_scope_covers_every_page_including_empty_and_pruned_histories() {
         assert!(status["coverage"].get("scope").is_none());
     }
 }
+
+#[test]
+fn standalone_receipts_ignore_existing_sidecars() {
+    let dir = Temp::new();
+    let path = dir.0.join("index.db");
+    let _writer = Store::open(&path).unwrap();
+    let reader = QueryStore::open(&path).unwrap();
+    let old = dir.0.join("index.db.receipts.sqlite3");
+    fs::write(&old, b"obsolete").unwrap();
+    let reply = query(&reader, "receipt/block", &[("height", "1")]);
+    assert_eq!(reply.http_status(), 409);
+    assert_eq!(reply.error.unwrap().code, "not_projected");
+    assert_eq!(fs::read(old).unwrap(), b"obsolete");
+}
+
+#[test]
+fn live_receipt_scope_gaps_duplicate_ids_pagination_and_filters() {
+    use hascan::storage::receipts::{
+        self, ReceiptBlock, ReceiptError, ReceiptSource, ReceiptTransaction,
+    };
+    use std::sync::Arc;
+    struct Source(bool);
+    impl ReceiptSource for Source {
+        fn load(&self, h: u64, _: Option<&str>) -> Result<Arc<ReceiptBlock>, ReceiptError> {
+            if h == 1 {
+                return Err(ReceiptError::Missing);
+            }
+            if h > 2 {
+                return Err(ReceiptError::NotStable(2));
+            }
+            let rows = (0..4)
+                .map(|i| {
+                    let events = if i == 3 {
+                        json!([{"data":"a".repeat(2*1024*1024)}])
+                    } else {
+                        json!([])
+                    };
+                    ReceiptTransaction::new(
+                        if i == 1 || i == 2 {
+                            TX_ID.into()
+                        } else {
+                            "00".repeat(32)
+                        },
+                        &json!({"gas_charged":i,"counts":{"channel_close":u32::from(i==2)}}),
+                        &json!({"events":events,"gas_used":10+i,"gas_charged":i}),
+                    )
+                })
+                .collect();
+            Ok(Arc::new(ReceiptBlock::new(
+                Checkpoint {
+                    height: h,
+                    hash: [2; 32],
+                },
+                &json!({"features":["gas","channel"],"tx_count":3,"block_events":[],"updated":self.0}),
+                rows,
+            )))
+        }
+    }
+    let get = |updated, route, params: &[(&str, &str)]| {
+        let args = params
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect::<Vec<_>>();
+        receipts::reply(Some(&Source(updated)), route, &args).unwrap()
+    };
+    let block = |p: &[(&str, &str)]| get(false, "receipt/block", p);
+    assert_eq!(
+        block(&[("height", "1")]).coverage.unwrap().reason,
+        Some("receipt_unavailable")
+    );
+    let gap = block(&[("height", "3")]).coverage.unwrap();
+    assert_eq!(gap.reason, Some("not_scanned"));
+    assert_eq!(gap.indexed_through_height, Some(2));
+    let page = block(&[("height", "2"), ("limit", "1")]);
+    assert_eq!(page.data.unwrap()["list"][0]["tx_index"], 1);
+    let cursor = page.next_cursor.unwrap();
+    let params = [("height", "2"), ("cursor", cursor.as_str())];
+    let next = block(&params);
+    assert_eq!(next.data.unwrap()["list"][0]["gas_charged"], 2);
+    assert_eq!(next.next_cursor, None);
+    assert_eq!(get(true, "receipt/block", &params).http_status(), 400);
+    let filtered = block(&[("height", "2"), ("event", "channel_close")])
+        .data
+        .unwrap();
+    assert_eq!(filtered["list"].as_array().unwrap().len(), 1);
+    assert_eq!(filtered["list"][0]["tx_index"], 2);
+    assert_eq!(filtered["tx_count"], 3);
+    assert_eq!(
+        block(&[("height", "2"), ("event", "tex_delivery")])
+            .coverage
+            .unwrap()
+            .reason,
+        Some("feature_unavailable")
+    );
+    assert_eq!(
+        block(&[("height", "2"), ("block_hash", &"ff".repeat(32))]).http_status(),
+        409
+    );
+    assert_eq!(
+        block(&[("height", "2"), ("cursor", "1:2:fake")]).http_status(),
+        400
+    );
+    let at = |i| {
+        get(
+            false,
+            "receipt/transaction",
+            &[("height", "2"), ("tx_index", i)],
+        )
+    };
+    assert_eq!(at("4").http_status(), 400);
+    assert_eq!(at("3").http_status(), 413);
+    let second = at("2").data.unwrap();
+    assert_eq!(second["positions"], json!([1, 2]));
+    assert_eq!(second["gas_used"], 12);
+    assert_eq!(second["features"], json!(["gas", "channel"]));
+    assert_eq!(second["tx_id"], TX_ID);
+}

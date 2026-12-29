@@ -17,16 +17,21 @@ redb = ["host", "fullnode/redb"]
 cx16rs = ["mainnet/cx16rs", "fullnode?/cx16rs"]
 
 [dependencies]
+fullnode-api = { path = "../../../fullnode/api", default-features = false }
 fullnode = { path = "../../../fullnode", default-features = false, optional = true }
 http1 = { path = "../../../kit/adapters/http1", optional = true }
 serde_json = "1"
 base = { path = "../../../protocol/base" }
 chain = { path = "../../../kit/chain", features = ["execute"] }
+engine = { path = "../../../kit/engine" }
 field = { path = "../../../protocol/field" }
 hascan = { path = "../.." }
 mainnet = { path = "../../../fullnode/mainnet", features = ["chain"] }
 sys = { path = "../../../protocol/sys" }
 hascan-projection = { path = "../projection" }
 
+crc32fast = "1"
+zstd-sys = { version = "2", default-features = false }
+
 [dev-dependencies]
-engine = { path = "../../../kit/engine" }
+tempfile = "3"

@@ -1,5 +1,6 @@
-//! Read-only HTTP serving against the durable SQLite scan checkpoint.
+//! Read-only HTTP serving for the durable scan index and optional live receipts.
 
+use crate::storage::receipts::{self, ReceiptSource};
 use crate::{QueryReply, QueryStore, StorageError};
 use http1::{Body, Method, Request, Response, StatusCode, header};
 use runtime::{Runtime, Semaphore, TcpListener};
@@ -10,6 +11,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+type ObjectQuery = dyn Fn(&str, &[(String, String)]) -> QueryReply + Send + Sync;
+
 struct Readers {
     available: Mutex<Vec<QueryStore>>,
     slots: Semaphore,
@@ -19,6 +22,10 @@ struct Readers {
 pub struct Router {
     runtime: Runtime,
     readers: Arc<Readers>,
+    receipts: Option<Arc<dyn ReceiptSource>>,
+    receipt_slots: Semaphore,
+    object_slots: Semaphore,
+    objects: Option<Arc<ObjectQuery>>,
     snapshot: Option<Arc<dyn Fn() -> Response + Send + Sync>>,
 }
 
@@ -44,6 +51,10 @@ pub fn router(
     Ok(Router {
         runtime,
         readers,
+        receipts: None,
+        receipt_slots: Semaphore::new(16),
+        object_slots: Semaphore::new(4),
+        objects: None,
         snapshot: None,
     })
 }
@@ -73,6 +84,21 @@ pub async fn serve_loopback(
 }
 
 impl Router {
+    /// Node-backed receipt reads run off the async runtime and do not take
+    /// connections or slots from the declaration index.
+    pub fn with_receipts(mut self, source: impl ReceiptSource + 'static) -> Self {
+        self.receipts = Some(Arc::new(source));
+        self
+    }
+
+    pub fn with_objects(
+        mut self,
+        query: impl Fn(&str, &[(String, String)]) -> QueryReply + Send + Sync + 'static,
+    ) -> Self {
+        self.objects = Some(Arc::new(query));
+        self
+    }
+
     /// Attach a blocking snapshot operation only for a full node with an indexer.
     pub fn with_snapshot(mut self, save: impl Fn() -> Response + Send + Sync + 'static) -> Self {
         self.snapshot = Some(Arc::new(save));
@@ -81,6 +107,25 @@ impl Router {
 
     pub async fn dispatch(&self, request: Request) -> Response {
         let path = request.uri().path();
+        if path == "/v1/hascan/prune" && self.objects.is_some() {
+            if request.method() != Method::POST {
+                return method_not_allowed("POST");
+            }
+            if request
+                .headers()
+                .get("x-hascan-confirm")
+                .is_none_or(|h| h != "prune")
+            {
+                return respond(QueryReply::error(
+                    "bad_request",
+                    "expected X-Hascan-Confirm: prune",
+                    None,
+                ));
+            }
+            return self
+                .query("prune".into(), request.uri().query().unwrap_or_default())
+                .await;
+        }
         if path == "/v1/hascan/snapshot"
             && let Some(save) = &self.snapshot
         {
@@ -119,6 +164,9 @@ impl Router {
                     *response.status_mut() = StatusCode::BAD_REQUEST;
                     return response;
                 };
+                if route == "prune" {
+                    return respond(QueryReply::error("not_found", "unknown query", None));
+                }
                 self.query(
                     route.into_owned(),
                     request.uri().query().unwrap_or_default(),
@@ -152,6 +200,47 @@ impl Router {
     }
 
     async fn execute(&self, route: String, params: Vec<(String, String)>) -> Response {
+        if matches!(
+            route.as_str(),
+            "diamond/history" | "asset/analysis" | "prune"
+        ) && let Some(objects) = self.objects.clone()
+        {
+            let Some(permit) = self.object_slots.try_acquire(1) else {
+                return respond(QueryReply::error("busy", "object readers are busy", None));
+            };
+            return respond(
+                self.runtime
+                    .spawn_blocking(move || {
+                        let _permit = permit;
+                        objects(&route, &params)
+                    })
+                    .await
+                    .unwrap_or_else(|_| {
+                        QueryReply::error("storage_error", "object query failed", None)
+                    }),
+            );
+        }
+        if receipts::is_route(&route) {
+            let Some(permit) = self.receipt_slots.try_acquire(1) else {
+                return respond(QueryReply::error("busy", "receipt readers are busy", None));
+            };
+            let source = self.receipts.clone();
+            let result = self
+                .runtime
+                .spawn_blocking(move || {
+                    let _permit = permit;
+                    receipts::reply(source.as_deref(), &route, &params)
+                })
+                .await;
+            return match result {
+                Ok(Ok(reply)) => respond(reply),
+                _ => respond(QueryReply::error(
+                    "storage_error",
+                    "receipt query failed",
+                    None,
+                )),
+            };
+        }
         let readers = self.readers.clone();
         let Some(permit) = readers.slots.try_acquire(1) else {
             return respond(QueryReply::error("busy", "query readers are busy", None));

@@ -302,7 +302,7 @@ pub(super) fn asset(ctx: &Snapshot<'_>, params: &Params<'_>) -> QueryResult<Quer
     let coverage = ctx.require(HistoryTable::AssetCreate, false)?;
     let row = directory_detail(ctx.conn, HistoryTable::AssetCreate, &serial.to_string())?;
     Ok(QueryReply::success(
-        catalog_list(ctx, HistoryTable::AssetCreate, row.into_iter(), true)?,
+        catalog_list(ctx, HistoryTable::AssetCreate, row, true)?,
         coverage,
         None,
     ))
@@ -345,7 +345,7 @@ pub(super) fn contract(ctx: &Snapshot<'_>, params: &Params<'_>) -> QueryResult<Q
     let coverage = ctx.require(HistoryTable::ContractDeploy, false)?;
     let row = directory_detail(ctx.conn, HistoryTable::ContractDeploy, address)?;
     Ok(QueryReply::success(
-        catalog_list(ctx, HistoryTable::ContractDeploy, row.into_iter(), true)?,
+        catalog_list(ctx, HistoryTable::ContractDeploy, row, true)?,
         coverage,
         None,
     ))
@@ -357,7 +357,7 @@ pub(super) fn contract_detail(ctx: &Snapshot<'_>, params: &Params<'_>) -> QueryR
         ctx.require_any(&[HistoryTable::ContractDeploy, HistoryTable::ContractUpdate])?;
     let deploy = if ctx.support(HistoryTable::ContractDeploy) {
         let row = directory_detail(ctx.conn, HistoryTable::ContractDeploy, address)?;
-        catalog_list(ctx, HistoryTable::ContractDeploy, row.into_iter(), true)?
+        catalog_list(ctx, HistoryTable::ContractDeploy, row, true)?
     } else {
         json!({"list": [], "addrs": {}, "degraded": true})
     };

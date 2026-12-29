@@ -7,7 +7,10 @@ use std::time::{Duration, Instant};
 use http1::{Body, Response, StatusCode};
 use serde_json::{Value, json};
 
-use hascan_fullnode::{Hascan, SnapshotSettings, manual_snapshot};
+use hascan_fullnode::{
+    CacheConfig, Hascan, Limits, LiveReceipts, ObjectConfig, ObjectHistory, ReceiptCacheConfig,
+    SnapshotSettings, manual_snapshot,
+};
 use sys::{Ret, ini::Ini};
 
 struct Settings {
@@ -17,9 +20,25 @@ struct Settings {
     synchronous: String,
     batch: usize,
     stop_at: u64,
+    receipt_cache: ReceiptCacheConfig,
+    objects: ObjectConfig,
+    object_cache: CacheConfig,
     snapshots: SnapshotSettings,
     server: bool,
     address: SocketAddr,
+}
+
+fn history_limits(ini: &mut Ini<'_>, name: &'static str, defaults: Limits) -> Ret<Limits> {
+    let mut section = ini.take(name);
+    let limits = Limits {
+        enabled: section.flag("enable", defaults.enabled)?,
+        keep_blocks: section.value("keep_blocks", 0u64)?,
+        prune_through: section.value("prune_through", 0u64)?,
+        max_events: section.value("max_events", defaults.max_events)?,
+        max_bytes: section.value("max_bytes", defaults.max_bytes)?,
+    };
+    section.finish()?;
+    Ok(limits)
 }
 
 fn parse(ini: &mut Ini<'_>, memory: bool) -> Ret<Settings> {
@@ -41,6 +60,10 @@ fn parse(ini: &mut Ini<'_>, memory: bool) -> Ret<Settings> {
         return Err(section.invalid("scan_batch_blocks"));
     }
     let stop_at = section.value("stop_at_height", 0u64)?;
+    // Accept the obsolete key for existing deployments. There is no data to rescan.
+    if section.take("receipt_rescan_from").is_some() {
+        eprintln!("warning: [hascan].receipt_rescan_from is obsolete and ignored");
+    }
     let snapshots = SnapshotSettings {
         pause: section.flag("pause", false)?,
         interval: section.value("snapshot_interval", SnapshotSettings::default().interval)?,
@@ -53,6 +76,38 @@ fn parse(ini: &mut Ini<'_>, memory: bool) -> Ret<Settings> {
     }
     section.finish()?;
 
+    let mut section = ini.take("hascan.receipt_cache");
+    let defaults = ReceiptCacheConfig::default();
+    let receipt_cache = ReceiptCacheConfig {
+        enable: section.flag("enable", defaults.enable)?,
+        max_memory_mb: section.value("max_memory_mb", defaults.max_memory_mb)?,
+        max_blocks: section.value("max_blocks", defaults.max_blocks)?,
+        ttl_seconds: section.value("ttl_seconds", defaults.ttl_seconds)?,
+        max_block_kb: section.value("max_block_kb", defaults.max_block_kb)?,
+    };
+    section.finish()?;
+    let mut section = ini.take("hascan.object_cache");
+    let c = CacheConfig::default();
+    let object_cache = CacheConfig {
+        enable: section.flag("enable", c.enable)?,
+        max_disk_bytes: section.value("max_disk_bytes", c.max_disk_bytes)?,
+        max_cache_bytes: section.value("max_cache_bytes", c.max_cache_bytes)?,
+        max_pending_bytes: section.value("max_pending_bytes", c.max_pending_bytes)?,
+        checkpoint_interval: section.value("checkpoint_interval", c.checkpoint_interval)?,
+        compression_level: section.value("compression_level", c.compression_level)?,
+    }
+    .validate()?;
+    section.finish()?;
+    let objects = ObjectConfig {
+        max_pairs: {
+            let mut section = ini.take("hascan.holders");
+            let n = section.value("max_pairs", ObjectConfig::default().max_pairs)?;
+            section.finish()?;
+            n
+        },
+        diamond: history_limits(ini, "hascan.diamond_history", Limits::diamond())?,
+        asset: history_limits(ini, "hascan.asset_history", Limits::asset())?,
+    };
     let mut section = ini.take("hascan_server");
     let server = section.flag("enable", false)?;
     let ip: IpAddr = section.value("listen_ip", IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))?;
@@ -73,6 +128,9 @@ fn parse(ini: &mut Ini<'_>, memory: bool) -> Ret<Settings> {
         synchronous,
         batch,
         stop_at,
+        receipt_cache,
+        objects,
+        object_cache,
         snapshots,
         server,
         address: SocketAddr::new(ip, port),
@@ -91,6 +149,34 @@ fn print(settings: &Settings) {
         settings.snapshots.interval,
         settings.snapshots.restore
     );
+    for (name, c) in [
+        ("diamond", settings.objects.diamond),
+        ("asset", settings.objects.asset),
+    ] {
+        println!(
+            "\n[hascan.{name}_history]\nenable = {}\nkeep_blocks = {}\nprune_through = {}\nmax_events = {}\nmax_bytes = {}",
+            c.enabled, c.keep_blocks, c.prune_through, c.max_events, c.max_bytes
+        );
+    }
+    println!(
+        "\n[hascan.holders]\nmax_pairs = {}",
+        settings.objects.max_pairs
+    );
+    let c = settings.object_cache;
+    println!(
+        "\n[hascan.object_cache]\nenable = {}\nmax_disk_bytes = {}\nmax_cache_bytes = {}\nmax_pending_bytes = {}\ncheckpoint_interval = {}\ncompression_level = {}",
+        c.enable,
+        c.max_disk_bytes,
+        c.max_cache_bytes,
+        c.max_pending_bytes,
+        c.checkpoint_interval,
+        c.compression_level
+    );
+    let cache = settings.receipt_cache;
+    println!(
+        "\n[hascan.receipt_cache]\nenable = {}\nmax_memory_mb = {}\nmax_blocks = {}\nttl_seconds = {}\nmax_block_kb = {}",
+        cache.enable, cache.max_memory_mb, cache.max_blocks, cache.ttl_seconds, cache.max_block_kb
+    );
     println!(
         "\n[hascan_server]\nenable = {}\nlisten_ip = {}\nlisten_port = {}",
         settings.server,
@@ -102,7 +188,13 @@ fn print(settings: &Settings) {
 fn assemble(mut host: fullnode::FullnodeConfig, settings: Settings) -> Ret<fullnode::Fullnode> {
     // The host's memory mode is supplied separately through the parsed settings.
     let path = settings.data_dir.join("hascan.sqlite3");
+    let objects = if settings.memory {
+        ObjectHistory::new(settings.objects)
+    } else {
+        ObjectHistory::persistent(settings.objects, &settings.data_dir, settings.object_cache)?
+    };
     if settings.enabled {
+        let history = objects.clone();
         let index_path = path.clone();
         host = host.with_indexer(move || {
             if !settings.memory {
@@ -116,6 +208,7 @@ fn assemble(mut host: fullnode::FullnodeConfig, settings: Settings) -> Ret<fulln
                 settings.stop_at,
                 settings.snapshots,
             )
+            .map(|scan| scan.with_objects(history.clone()))
         });
     }
     let runtime = fullnode::tokio_host::build(host.runtime_config())?;
@@ -127,12 +220,16 @@ fn assemble(mut host: fullnode::FullnodeConfig, settings: Settings) -> Ret<fulln
         opened = opened.with_service(move |shutdown| {
             let queries = hascan::server::router(&path, 4, runtime.clone())
                 .map_err(|error| sys::errf!("open hascan query readers: {error}"))?;
+            let queries =
+                queries.with_receipts(LiveReceipts::new(reader.clone(), settings.receipt_cache));
             let manual = ManualSnapshot {
                 path,
                 reader,
                 last: Mutex::new(None),
             };
-            let router = queries.with_snapshot(move || manual.save());
+            let router = queries
+                .with_objects(move |route, params| objects.query(route, params))
+                .with_snapshot(move || manual.save());
             let listener = runtime
                 .block_on(runtime.bind(settings.address))
                 .map_err(|error| sys::errf!("bind hascan server: {error}"))?;
@@ -204,10 +301,11 @@ fn main() -> ExitCode {
     } else {
         fullnode::Backend::LevelDb
     };
-    fullnode::launch(
+    fullnode::launch_with_receipt_defaults(
         "hascan",
         "hascan.config.ini",
         default_backend,
+        fullnode::ReceiptDefaults::All,
         parse,
         print,
         assemble,

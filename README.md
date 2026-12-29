@@ -16,14 +16,22 @@ On resume, the stable block hash at the saved height is checked. Recent mode can
 
 By default, each commit contains at most 32 blocks and 4,096 event and aggregate delta items; use `Indexer::with_batch_limits` to adjust this. A single block that exceeds the item limit is committed on its own. If reading from the source or validation fails, the scan resumes from the last committed batch.
 
+## Object histories
+
+The integrated host serves [HACD history and issued asset analysis](docs/objects/README.md) from compressed pages under `data_dir/objects-v3`. A validated checkpoint preserves pending events and holder reconciliation work across restarts. The default disk budget is 16 MiB, including temporary checkpoint space. See the [example configuration](hascan.config.ini.example) for the page cache, independent history windows and logical limits. Loopback pruning is temporary. Use `prune_through` for a persistent cutoff. The volatile mode remains available with `[hascan.object_cache] enable=false`.
+
 ## Scanning mainnet and starting the query service
 
 The production entry point is [hascan](adapters/fullnode/src/main.rs). The full node provides the node API through `[server]`, and Hascan provides index queries and manual snapshots on a loopback address through `[hascan_server]`. They are enabled separately, with default ports 8082 and 18082.
 
+The Hascan binary enables [stable block receipts](docs/receipts/README.md) and all collection categories by default. Explicit INI values override these defaults. Set `[receipt]` → `enable = false` to disable collection. The standalone fullnode keeps its own defaults. The integrated server reads receipts from the node on demand and shares a bounded memory cache across block and transaction queries. Only the declaration index uses SQLite. Standalone `hascan-query` has no live receipt source.
+
+For a new installation, copy [hascan.config.ini.example](hascan.config.ini.example) to `hascan.config.ini`. The example connects to the local upstream at `127.0.0.1:3337` with peer discovery and cached peer reconnection disabled. It listens on loopback for P2P on port 3338, the full node API on 8082 and the Hascan API on 18082. Relative data paths resolve from the working directory. Use a separate node database from the upstream.
+
 The Hascan host retains node synchronization, proof of work, and block validation, and uses LevelDB by default. To switch to redb, add `--no-default-features --features redb`. The host does not provide a mining service, and the node API directory does not list mining endpoints. If you previously provided a mining service through this port, point those clients to a separate fullnode with `mining` enabled, and remove the mining service settings from the Hascan configuration.
 
 ```sh
-cargo run --release --locked --manifest-path adapters/fullnode/Cargo.toml --bin hascan -- --config hascan.config.ini
+cargo run --release --locked --manifest-path adapters/fullnode/Cargo.toml --bin hascan -- --config "$PWD/hascan.config.ini"
 ```
 
 The standalone query command is provided by the [Tokio host](adapters/tokio/src/main.rs). It only reads an existing index and can run during a scan.

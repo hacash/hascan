@@ -9,6 +9,7 @@ use crate::policy::{HistoryTable, Projection, RetentionPolicy};
 pub(crate) mod facts;
 mod history;
 mod query;
+pub use query::receipts;
 mod schema;
 mod snapshot;
 

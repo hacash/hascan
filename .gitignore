@@ -34,6 +34,7 @@ rustc-ice-*.txt
 *.sqlite3-shm
 hacash_scan_data/
 hacash_mainnet_data/
+hascan_mainnet_data/
 *.log
 
 *.md

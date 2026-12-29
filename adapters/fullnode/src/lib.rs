@@ -10,8 +10,12 @@ use mainnet::MainnetChain;
 
 use hascan_projection as project;
 pub use project::{PROJECTION, block_events, project_range};
+mod objects;
 mod ranking;
+pub use objects::{CacheConfig, Limits, ObjectConfig, ObjectHistory};
+mod receipts;
 pub use project::BalanceRanking;
+pub use receipts::{LiveReceipts, ReceiptCacheConfig};
 
 pub(crate) fn storage_error(error: hascan::StorageError) -> sys::Error {
     if error.is_busy() {
@@ -24,6 +28,7 @@ pub(crate) fn storage_error(error: hascan::StorageError) -> sys::Error {
 struct StableSource<'a, 'b> {
     blocks: &'a StableBlocks<'b, MainnetChain>,
     tip: Checkpoint,
+    tip_block: std::cell::RefCell<Option<mainnet::BlockRef>>,
 }
 
 impl<'a, 'b> StableSource<'a, 'b> {
@@ -43,6 +48,7 @@ impl<'a, 'b> StableSource<'a, 'b> {
         }
         Ok(Self {
             blocks,
+            tip_block: Default::default(),
             tip: Checkpoint {
                 height,
                 hash: *hash.as_array(),
@@ -74,12 +80,17 @@ impl BlockSource for StableSource<'_, '_> {
         if height > self.tip.height {
             return Ok(None);
         }
-        self.blocks
+        let block = self
+            .blocks
             .block(height)
-            .map_err(|error| SourceError::Read(error.to_string()))?
-            .as_ref()
-            .map(project::block_events)
-            .transpose()
+            .map_err(|error| SourceError::Read(error.to_string()))?;
+        let events = block.as_ref().map(project::block_events).transpose()?;
+        // The common one-block increment can reuse this exact block for both
+        // projections, including the stable timestamp for holding periods.
+        if height == self.tip.height {
+            self.tip_block.replace(block);
+        }
+        Ok(events)
     }
 }
 
@@ -148,6 +159,7 @@ pub struct Hascan {
     batch_blocks: usize,
     stop_at: u64,
     complete: bool,
+    objects: Option<ObjectHistory>,
     snapshots: SnapshotSettings,
     directory: Option<PathBuf>,
 }
@@ -184,12 +196,18 @@ impl Hascan {
             batch_blocks,
             stop_at,
             complete: false,
+            objects: None,
         })
+    }
+
+    pub fn with_objects(mut self, objects: ObjectHistory) -> Self {
+        self.objects = Some(objects);
+        self
     }
 
     fn scan_to(
         &mut self,
-        source: StableSource<'_, '_>,
+        source: &StableSource<'_, '_>,
         stopping: &dyn Fn() -> bool,
     ) -> sys::Ret<Option<Checkpoint>> {
         let mut last = None;
@@ -197,25 +215,24 @@ impl Hascan {
             max_blocks: self.batch_blocks,
             ..BatchLimits::default()
         };
-        let report =
-            hascan::Indexer::new(&source, &mut self.store, hascan::IndexPolicy::default())
-                .with_batch_limits(limits)
-                .run_controlled(|report| {
-                    if let Some(checkpoint) = report.checkpoint
-                        && last != Some(checkpoint.height)
-                    {
-                        eprintln!(
-                            "[hascan] indexed height={} target={}",
-                            checkpoint.height, report.stable_tip.height
-                        );
-                        last = Some(checkpoint.height);
-                    }
-                    !stopping()
-                })
-                .map_err(|error| match error {
-                    hascan::IndexError::Storage(storage) => storage_error(storage),
-                    error => sys::errf!("hascan index: {error}"),
-                })?;
+        let report = hascan::Indexer::new(source, &mut self.store, hascan::IndexPolicy::default())
+            .with_batch_limits(limits)
+            .run_controlled(|report| {
+                if let Some(checkpoint) = report.checkpoint
+                    && last != Some(checkpoint.height)
+                {
+                    eprintln!(
+                        "[hascan] indexed height={} target={}",
+                        checkpoint.height, report.stable_tip.height
+                    );
+                    last = Some(checkpoint.height);
+                }
+                !stopping()
+            })
+            .map_err(|error| match error {
+                hascan::IndexError::Storage(storage) => storage_error(storage),
+                error => sys::errf!("hascan index: {error}"),
+            })?;
         Ok(report.checkpoint)
     }
 }
@@ -264,7 +281,7 @@ impl chain::Indexer<MainnetChain> for Hascan {
             .checkpoint()
             .map_err(storage_error)?
             .map_or(0, |cp| cp.height);
-        loop {
+        let tip_block = loop {
             // Finish the initial local catch-up once. On subsequent scans split
             // at each exact boundary, even if a normal batch would cross it.
             let end = if automatic && let Some(previous) = saved {
@@ -279,7 +296,7 @@ impl chain::Indexer<MainnetChain> for Hascan {
             };
             let source = StableSource::new(blocks, end)
                 .map_err(|e| sys::errf!("hascan stable source: {e}"))?;
-            let Some(cp) = self.scan_to(source, stopping)? else {
+            let Some(cp) = self.scan_to(&source, stopping)? else {
                 return Ok(());
             };
             if stopping() {
@@ -297,10 +314,13 @@ impl chain::Indexer<MainnetChain> for Hascan {
                 eprintln!("[hascan] saved snapshot {height}");
             }
             if height >= target {
-                break;
+                break source.tip_block.into_inner();
             }
-        }
+        };
         ranking::publish(&mut self.store, blocks, stopping)?;
+        if let Some(objects) = &self.objects {
+            objects.scan(blocks, height, tip_block, stopping)?;
+        }
         self.complete = self.stop_at != 0 && height >= self.stop_at;
         Ok(())
     }

@@ -1,4 +1,5 @@
 """Start a file-backed Hascan binary with no peers and replay historical blocks."""
+import configparser
 import contextlib
 import http.client
 import json
@@ -12,25 +13,84 @@ import time
 BLOCKS = Path(__file__).resolve().parents[4] / "fullnodetest/fullnode-tests/fixtures/blocks-1-10.hex"
 
 
-def query(port, target, body=None, expected=200):
+def query(port, target, body=None, expected=200, headers=None):
     with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=10)) as conn:
-        conn.request("GET" if body is None else "POST", target, body=body)
+        conn.request("GET" if body is None else "POST", target, body=body, headers=headers or {})
         response = conn.getresponse()
         raw = response.read()
-        assert response.status == expected, (target, response.status, raw[:200])
+        assert (response.status in expected if isinstance(expected, tuple) else response.status == expected), (target, response.status, raw[:200])
         return json.loads(raw)
 
 
-def wait_until(process, port, path, ready):
+def wait_until(process, port, path, ready, expected=200):
     for _ in range(200):
         assert process.poll() is None, "Hascan exited unexpectedly"
         try:
-            if ready(query(port, path)):
+            if ready(query(port, path, expected=expected)):
                 return
         except ConnectionRefusedError:
             pass
         time.sleep(0.05)
     raise AssertionError(f"timed out waiting for {path}")
+
+
+FEATURES = {
+    "gas", "fee", "gas_fee", "reward", "burn", "ast", "transfer", "tex", "channel",
+    "asset_create", "log", "contract_log", "maincall_return", "diamond_mint", "inscription",
+}
+
+
+def check_receipt_defaults(binary, tmp, printed):
+    def receipts(text):
+        ini = configparser.ConfigParser(interpolation=None)
+        ini.read_string(text)
+        return {name: dict(ini[name]) for name in ini
+                if name.startswith("receipt") or name == "hascan.receipt_cache"}
+
+    defaults = receipts(printed)
+    assert defaults["hascan.receipt_cache"] == {
+        "enable": "true", "max_memory_mb": "32", "max_blocks": "200",
+        "ttl_seconds": "1800", "max_block_kb": "4096",
+    }
+    assert defaults["receipt"] == {"enable": "true", "open_height": "0", "keep_blocks": "0"}
+    for name, entries in defaults.items():
+        if name.startswith("receipt.collect"):
+            assert set(entries.values()) == {"true"}, (name, entries)
+
+    example = Path(__file__).resolve().parents[3] / "hascan.config.ini.example"
+    assert receipts(example.read_text()) == defaults
+    subprocess.run([binary, "--config", example, "--check-config"], cwd=tmp, check=True)
+    custom = Path(tmp) / "custom.ini"
+    custom.write_text("""
+[database]
+data_dir=./chain
+[receipt]
+enable=false
+open_height=7
+keep_blocks=9
+[receipt.collect]
+core=false
+fee=true
+log=false
+[receipt.collect.hacd]
+mint=false
+[hascan.receipt_cache]
+max_memory_mb=48
+max_blocks=350
+""")
+    effective = receipts(subprocess.check_output(
+        [binary, "--config", custom, "--print-config"], cwd=tmp, text=True,
+    ))
+    assert effective["hascan.receipt_cache"] == {
+        **defaults["hascan.receipt_cache"], "max_memory_mb": "48", "max_blocks": "350",
+    }
+    assert effective["receipt"] == {"enable": "false", "open_height": "7", "keep_blocks": "9"}
+    flags = effective["receipt.collect"]
+    assert {key for key, value in flags.items() if value == "false"} == {
+        "gas", "gas_fee", "reward", "burn", "log",
+    }
+    assert flags["fee"] == effective["receipt.collect.hvm"]["log"] == "true"
+    assert effective["receipt.collect.hacd"] == {"mint": "false", "inscription": "true"}
 
 
 def check(binary):
@@ -59,8 +119,12 @@ data_dir=./scan
 enable=true
 listen_port={api_port}
 """)
+        defaults = config.read_text()
         command = [binary, "--config", config]
         printed = subprocess.check_output([*command, "--print-config"], cwd=tmp, text=True)
+        check_receipt_defaults(binary, tmp, printed)
+        assert "[hascan.object_cache]" in printed
+        assert "receipt_rescan_from" not in printed
         assert "[server]" in printed and "[hascan_server]" in printed
         assert "[miner]" not in printed and "[diamond_miner]" not in printed
         bad_config = Path(tmp) / "mining.ini"
@@ -95,11 +159,117 @@ listen_port={api_port}
             assert page["data"]["scope"] == page["coverage"]["scope"] == "top_level_declarations"
             summary = query(api_port, "/v1/query/block/summary?height=1")
             assert summary["ok"] and summary["data"]["height"] == 1, summary
+            assert not list(Path(tmp).rglob("*.receipts.sqlite3*"))
+            unstable = query(api_port, f"/v1/query/receipt/block?height={stable+1}", expected=409)
+            assert unstable["coverage"]["reason"] == "not_scanned"
+            wait_until(process, api_port, f"/v1/query/receipt/block?height={stable}",
+                       lambda r: r["ok"], expected=(200, 409))
+            for h in range(1, stable + 1):
+                node = query(node_port, f"/receipt?height={h}&unit=mei")
+                data = query(api_port, f"/v1/query/receipt/block?height={h}")["data"]
+                for key in ("height", "block_hash", "features", "block_events", "available"):
+                    assert data[key] == node[key], (key, data, node)
+                assert set(data["features"]) == FEATURES, data["features"]
+                assert data["counts"]["reward"] == 1
+                assert data["tx_count"] == len(node["transactions"]) - 1
+                for tx in node["transactions"]:
+                    indexed_tx = query(api_port, f"/v1/query/receipt/transaction?height={h}&tx_index={tx['tx_index']}")["data"]
+                    assert all(indexed_tx[k] == v for k, v in tx.items()), (indexed_tx, tx)
+            diamond = "/v1/query/diamond/history?name=XXITVK"
+            asset = "/v1/query/asset/analysis?serial=1025"
+            wait_until(process, api_port, diamond, lambda r: (r.get("coverage") or {}).get("indexed_through_height") == stable, expected=(200,409,503))
+            assert query(api_port, asset)["coverage"]["state"] == "complete"
+            assert query(api_port, diamond)["data"]["list"] == []
+            prune = "/v1/hascan/prune?scope=asset&through=4"
+            query(api_port, prune, body=b"", expected=400)
+            query(api_port, "/v1/query/prune?scope=asset&through=4", expected=404)
+            assert query(api_port, prune, body=b"", headers={"X-Hascan-Confirm":"prune"})["data"]["pruned_through"] == 4
+            assert query(api_port, asset)["coverage"]["complete_from_height"] == 5
+            assert query(api_port, diamond)["coverage"]["state"] == "complete"
+            assert query(api_port, "/v1/query/receipt/block?height=1")["ok"]
             snapshot = query(api_port, "/v1/hascan/snapshot", b"")
             assert snapshot == {"height": stable, "file": f"{stable}.zip"}, snapshot
             repeated = query(api_port, "/v1/hascan/snapshot", b"", expected=429)
             assert repeated["error"] == "snapshot_rate_limit"
             assert 0 < repeated["retry_after_seconds"] <= 8 * 3600
+        finally:
+            if process.poll() is None:
+                process.terminate()
+            process.wait(timeout=10)
+
+        # A second host process must recover the same checkpoint without
+        # rewriting it. The temporary prune must not survive the restart.
+        cache_dir = Path(tmp) / "scan" / "objects-v3"
+        manifest = cache_dir / "current"
+        saved = manifest.stat().st_mtime_ns
+        process = subprocess.Popen(command, cwd=tmp, stderr=subprocess.PIPE)
+        try:
+            wait_until(process, api_port, asset,
+                       lambda x: (x.get("coverage") or {}).get("indexed_through_height") == stable,
+                       expected=(200, 409, 503))
+            assert query(api_port, asset)["data"]["pruned_through"] == 0
+            assert manifest.stat().st_mtime_ns == saved
+        finally:
+            if process.poll() is None:
+                process.terminate()
+            _, logs = process.communicate(timeout=10)
+        assert f"restored object checkpoint height={stable}".encode() in logs, logs
+        # Restart at an existing SQLite checkpoint. The in-memory prune
+        # request expires, while INI cuts and independent windows are applied.
+        config.write_text(defaults + """
+[hascan.asset_history]
+prune_through=2
+[hascan.diamond_history]
+keep_blocks=1
+""")
+        process = subprocess.Popen(command, cwd=tmp)
+        try:
+            wait_until(process, api_port, asset,
+                       lambda x: (x.get("coverage") or {}).get("indexed_through_height") == stable,
+                       expected=(200, 409, 503))
+            assert query(api_port, asset)["coverage"]["complete_from_height"] == 3
+            assert query(api_port, diamond)["coverage"]["complete_from_height"] == stable
+        finally:
+            if process.poll() is None:
+                process.terminate()
+            process.wait(timeout=10)
+
+        # Existing sidecars must be ignored. The receipt API works even with
+        # a paused declaration scanner and the memory cache turned off.
+        old = Path(tmp) / "scan" / "hascan.sqlite3.receipts.sqlite3"
+        assert not old.exists()
+        old.write_bytes(b"obsolete")
+        config.write_text(config.read_text().replace("[hascan]\n", "[hascan]\npause=true\n")
+                          + "\n[hascan.receipt_cache]\nenable=false\n")
+        process = subprocess.Popen(command, cwd=tmp)
+        try:
+            wait_until(process, api_port, f"/v1/query/receipt/block?height={stable}",
+                       lambda r: r["ok"], expected=(200, 409))
+            assert query(api_port, f"/v1/query/receipt/block?height={stable}")["data"] == data
+            assert old.read_bytes() == b"obsolete"
+        finally:
+            if process.poll() is None:
+                process.terminate()
+            process.wait(timeout=10)
+
+        # Eviction must follow the node's read floor, even when the old block
+        # is still in the LRU and its canonical hash did not change.
+        config.write_text(defaults.replace("./chain", "./window-chain").replace("./scan", "./window-scan")
+                          + "\n[receipt]\nkeep_blocks=1\n")
+        process = subprocess.Popen(command, cwd=tmp)
+        try:
+            wait_until(process, node_port, "/status", lambda r: r["ret"] == 0)
+            route = "/v1/query/receipt/block?height="
+            for block in blocks[:5]:
+                assert query(node_port, "/submit/block", block)["status"] == "connected"
+            wait_until(process, api_port, route + "1", lambda r: r["ok"], expected=(200, 409))
+            assert query(api_port, route + "1")["ok"]
+            assert query(node_port, "/submit/block", blocks[5])["status"] == "connected"
+            wait_until(process, api_port, route + "2", lambda r: r["ok"], expected=(200, 409))
+            wait_until(process, api_port, diamond, lambda x: (x.get("coverage") or {}).get("complete_from_height")==2, expected=(200,409,503))
+            assert query(api_port, asset)["data"]["pruned_through"] == 1
+            expired = query(api_port, route + "1", expected=409)
+            assert expired["coverage"]["reason"] == "receipt_unavailable", expired
         finally:
             if process.poll() is None:
                 process.terminate()

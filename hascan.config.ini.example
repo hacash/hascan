@@ -1,0 +1,137 @@
+# Hascan mainnet full node. Relative paths resolve from the working directory.
+# Keep this node's database separate from the upstream node on port 3337.
+[database]
+data_dir = ./hascan_mainnet_data
+backend = auto
+small_machine = false
+sync = false
+
+# Dial the local upstream only. Accept incoming P2P connections on loopback.
+[p2p]
+enable = true
+listen_ip = 127.0.0.1
+listen_port = 3338
+boot_nodes = 127.0.0.1:3337
+node_name = hascan
+find_nodes = false
+use_stable_nodes = false
+accept_nodes = true
+backbone_peers = 4
+offshoot_peers = 200
+block_queue_cap = 8
+sync_window = 3
+sync_max_blocks = 10000
+sync_max_bytes = 20971520
+serve_max_blocks = 10000
+serve_max_bytes = 20971520
+
+[chain]
+height_max = 0
+unstable_block = 4
+fast_sync = false
+side_tree_capacity = 256
+supply_audit = false
+
+[txpool]
+maxs = 10, 10
+min_fee_purity = 6024000000
+
+[runtime]
+worker_threads = 4
+max_blocking_threads = 8
+
+[display]
+enable = false
+recent_blocks = true
+average_fee_purity = true
+show_miner_name = false
+
+# Fullnode HTTP API used by Explorer.
+[server]
+enable = true
+listen_ip = 127.0.0.1
+listen_port = 8082
+max_size = 10485760
+debug_routes = false
+
+# Hascan collects all receipt categories by default, even if these sections
+# are omitted. Explicit settings take precedence. Zero keeps all heights.
+[receipt]
+enable = true
+open_height = 0
+keep_blocks = 0
+
+[receipt.collect]
+gas = true
+fee = true
+gas_fee = true
+reward = true
+burn = true
+ast = true
+transfer = true
+tex = true
+channel = true
+asset_create = true
+log = true
+
+[receipt.collect.hvm]
+log = true
+maincall_return = true
+
+[receipt.collect.hacd]
+mint = true
+inscription = true
+
+[hascan]
+enable = true
+data_dir = ./hacash_scan_data
+synchronous = NORMAL
+scan_batch_blocks = 200
+stop_at_height = 0
+pause = false
+snapshot_interval = 10000
+restore_snapshot = 0
+
+# Bounded compressed history under data_dir/objects-v3.
+# Set enable=false here to use the original volatile object histories.
+# During long scans save every checkpoint_interval blocks and at scan end.
+[hascan.object_cache]
+enable = true
+max_disk_bytes = 16777216
+max_cache_bytes = 2097152
+max_pending_bytes = 524288
+checkpoint_interval = 16384
+compression_level = 9
+
+# Stable projections. Limits intersect.
+# keep_blocks=0 retains all available heights subject to event and byte limits.
+# prune_through is inclusive. max_events=0 or max_bytes=0 keeps no history.
+[hascan.diamond_history]
+enable = true
+keep_blocks = 0
+prune_through = 0
+max_events = 400000
+max_bytes = 67108864
+
+[hascan.asset_history]
+enable = true
+keep_blocks = 0
+prune_through = 0
+max_events = 50000
+max_bytes = 8388608
+
+[hascan.holders]
+max_pairs = 100000
+
+[hascan.receipt_cache]
+enable = true
+max_memory_mb = 32
+max_blocks = 200
+ttl_seconds = 1800
+max_block_kb = 4096
+
+# Hascan index and live receipt API used by Explorer.
+[hascan_server]
+enable = true
+listen_ip = 127.0.0.1
+listen_port = 18082
