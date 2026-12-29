@@ -1,0 +1,18 @@
+[package]
+name = "hascan-projection"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+base = { path = "../../../protocol/base" }
+field = { path = "../../../protocol/field" }
+hascan = { path = "../.." }
+mainnet = { path = "../../../fullnode/mainnet" }
+serde_json = "1"
+sys = { path = "../../../protocol/sys" }
+vmwire = { path = "../../../hvm/wire", default-features = false, features = ["actions"] }
+
+[dev-dependencies]
+engine = { path = "../../../kit/engine" }
+mainnet = { path = "../../../fullnode/mainnet", features = ["execute"] }

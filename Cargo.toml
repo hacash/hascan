@@ -3,27 +3,28 @@ name = "hascan"
 version = "0.1.0"
 edition = "2024"
 
-[dependencies]
-serde_json = "1.0.116"
-rusqlite = "0.32.1"
-app = { path = "../fullnode/app", default-features = false }
-sys = { path = "../fullnode/sys" }
-field = { path = "../fullnode/field" }
-base = { path = "../fullnode/base" }
-protocol = { path = "../fullnode/protocol" }
-mint = { path = "../fullnode/mint" }
-vm = { path = "../fullnode/vm" }
-
 [features]
-default = ["db-leveldb-sys"]
-db-sled = ["app/db-sled"]
-db-rusty-leveldb = ["app/db-rusty-leveldb"]
-db-leveldb-sys = ["app/db-leveldb-sys"]
-db-rocksdb = ["app/db-rocksdb"]
+http-api = ["dep:http1", "dep:runtime", "dep:percent-encoding", "dep:url"]
 
-# [profile.release]
-# opt-level = 3       # Optimize for size.
-# lto = true          # Enable Link Time Optimization
-# codegen-units = 1   # Reduce number of codegen units to increase optimizations.
-# panic = 'abort'     # Abort on panic
-# strip = true        # Strip symbols from binary
+[workspace]
+resolver = "2"
+members = ["adapters/tokio"]
+default-members = [".", "adapters/tokio"]
+exclude = ["adapters/fullnode", "adapters/projection"]
+
+[dependencies]
+http1 = { path = "../kit/adapters/http1", optional = true }
+runtime = { path = "../kit/runtime", optional = true }
+percent-encoding = { version = "2", optional = true }
+bs58 = { version = "0.5", features = ["check"] }
+rusqlite = { version = "0.32.1", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+url = { version = "2", optional = true }
+sha2 = "0.10"
+tempfile = "3"
+zip = { version = "4.6", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[dev-dependencies]
+runtime-async = { path = "../kit/adapters/runtime-async" }

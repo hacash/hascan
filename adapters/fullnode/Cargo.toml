@@ -1,0 +1,32 @@
+[package]
+name = "hascan-fullnode"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "hascan"
+path = "src/main.rs"
+required-features = ["host"]
+
+[features]
+default = ["leveldb"]
+host = ["dep:fullnode", "fullnode/http-api", "fullnode/tokio-host", "dep:http1", "hascan/http-api"]
+leveldb = ["host", "fullnode/leveldb"]
+redb = ["host", "fullnode/redb"]
+cx16rs = ["mainnet/cx16rs", "fullnode?/cx16rs"]
+
+[dependencies]
+fullnode = { path = "../../../fullnode", default-features = false, optional = true }
+http1 = { path = "../../../kit/adapters/http1", optional = true }
+serde_json = "1"
+base = { path = "../../../protocol/base" }
+chain = { path = "../../../kit/chain", features = ["execute"] }
+field = { path = "../../../protocol/field" }
+hascan = { path = "../.." }
+mainnet = { path = "../../../fullnode/mainnet", features = ["chain"] }
+sys = { path = "../../../protocol/sys" }
+hascan-projection = { path = "../projection" }
+
+[dev-dependencies]
+engine = { path = "../../../kit/engine" }

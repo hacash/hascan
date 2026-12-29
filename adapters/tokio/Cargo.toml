@@ -1,0 +1,14 @@
+[package]
+name = "hascan-tokio"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "hascan-query"
+path = "src/main.rs"
+
+[dependencies]
+hascan = { path = "../..", features = ["http-api"] }
+runtime-tokio = { path = "../../../fullnode/runtime-tokio" }
+tokio = { version = "1", features = ["rt-multi-thread", "signal"] }

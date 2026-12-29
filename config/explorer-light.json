@@ -1,0 +1,9 @@
+{
+  "scan": "all",
+  "retention": {
+    "tables": {
+      "block": { "max_rows": 2016 },
+      "transaction": { "max_rows": 0 }
+    }
+  }
+}
