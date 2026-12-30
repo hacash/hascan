@@ -148,11 +148,7 @@ fn append_payload(
     if start >= limit {
         return Ok(false);
     }
-    let mut writer = LimitedPayload {
-        bytes,
-        limit,
-        exceeded: false,
-    };
+    let mut writer = LimitedPayload::new(bytes, limit);
     let result = serde_json::to_writer(&mut writer, payload);
     if writer.exceeded {
         writer.bytes.truncate(start);
@@ -161,10 +157,23 @@ fn append_payload(
     result.map(|()| true)
 }
 
-struct LimitedPayload<'a> {
+pub(super) struct LimitedPayload<'a> {
     bytes: &'a mut Vec<u8>,
     limit: usize,
     exceeded: bool,
+}
+
+impl<'a> LimitedPayload<'a> {
+    pub(super) fn new(bytes: &'a mut Vec<u8>, limit: usize) -> Self {
+        Self {
+            bytes,
+            limit,
+            exceeded: false,
+        }
+    }
+    pub(super) fn exceeded(&self) -> bool {
+        self.exceeded
+    }
 }
 
 impl io::Write for LimitedPayload<'_> {

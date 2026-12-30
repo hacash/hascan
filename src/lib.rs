@@ -5,6 +5,7 @@ pub mod source;
 pub mod storage;
 
 use std::ops::RangeInclusive;
+use std::time::{Duration, Instant};
 
 use thiserror::Error;
 
@@ -74,6 +75,7 @@ pub struct Indexer<'a, S: BlockSource + ?Sized> {
     store: &'a mut Store,
     policy: IndexPolicy,
     batch_limits: BatchLimits,
+    budget: Option<(usize, Duration)>,
 }
 
 impl<'a, S: BlockSource + ?Sized> Indexer<'a, S> {
@@ -83,11 +85,19 @@ impl<'a, S: BlockSource + ?Sized> Indexer<'a, S> {
             store,
             policy,
             batch_limits: BatchLimits::default(),
+            budget: None,
         }
     }
 
     pub fn with_batch_limits(mut self, batch_limits: BatchLimits) -> Self {
         self.batch_limits = batch_limits;
+        self
+    }
+
+    /// Additional limits for a group of whole blocks. A single block always
+    /// makes progress, even when larger than the grouping budget.
+    pub fn with_batch_budget(mut self, bytes: usize, age: Duration) -> Self {
+        self.budget = Some((bytes, age));
         self
     }
 
@@ -130,6 +140,8 @@ impl<'a, S: BlockSource + ?Sized> Indexer<'a, S> {
         let mut parent_hash = plan.parent_hash;
         let mut pending = Vec::new();
         let mut pending_items = 0usize;
+        let mut pending_bytes = 0usize;
+        let mut started = Instant::now();
         for height in blocks {
             if !keep_running(&report) {
                 return Ok(report);
@@ -152,7 +164,12 @@ impl<'a, S: BlockSource + ?Sized> Indexer<'a, S> {
             }
             parent_hash = batch.hash;
             let items = batch.events.len().saturating_add(batch.aggregates.len());
-            if pending_items.saturating_add(items) > self.batch_limits.max_items {
+            let bytes = self.budget.map_or(0, |_| batch.group_charge());
+            if pending_items.saturating_add(items) > self.batch_limits.max_items
+                || self
+                    .budget
+                    .is_some_and(|(max, _)| pending_bytes.saturating_add(bytes) > max)
+            {
                 if !keep_running(&report) {
                     return Ok(report);
                 }
@@ -165,10 +182,18 @@ impl<'a, S: BlockSource + ?Sized> Indexer<'a, S> {
                 )?;
                 pending_items = 0;
             }
+            if pending.is_empty() {
+                started = Instant::now();
+                pending_bytes = 0;
+            }
+            pending_bytes = pending_bytes.saturating_add(bytes);
             pending_items = pending_items.saturating_add(items);
             pending.push(batch);
             if pending.len() == self.batch_limits.max_blocks
                 || pending_items >= self.batch_limits.max_items
+                || self
+                    .budget
+                    .is_some_and(|(max, age)| pending_bytes >= max || started.elapsed() >= age)
             {
                 if !keep_running(&report) {
                     return Ok(report);

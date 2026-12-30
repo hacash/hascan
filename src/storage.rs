@@ -56,6 +56,48 @@ pub struct BlockBatch {
     pub aggregates: Vec<AggregateDelta>,
 }
 
+impl BlockBatch {
+    // Account for retained allocations and an encoding allowance without
+    // materializing a second copy. This bounds batching, not the source block.
+    pub(crate) fn group_charge(&self) -> usize {
+        fn charge(v: &Value) -> usize {
+            match v {
+                Value::String(s) => s.capacity().saturating_add(s.len().saturating_mul(6)),
+                Value::Array(a) => a
+                    .iter()
+                    .fold(a.capacity().saturating_mul(size_of::<Value>()), |n, v| {
+                        n.saturating_add(charge(v))
+                    }),
+                Value::Object(m) => m.iter().fold(768usize, |n, (k, v)| {
+                    n.saturating_add(160)
+                        .saturating_add(k.capacity())
+                        .saturating_add(k.len().saturating_mul(6))
+                        .saturating_add(charge(v))
+                }),
+                _ => 32,
+            }
+        }
+        let base = 256usize
+            .saturating_add(
+                self.events
+                    .capacity()
+                    .saturating_mul(size_of::<HistoryEvent>()),
+            )
+            .saturating_add(
+                self.aggregates
+                    .capacity()
+                    .saturating_mul(size_of::<AggregateDelta>()),
+            );
+        let events = self.events.iter().fold(base, |n, e| {
+            n.saturating_add(128).saturating_add(charge(&e.payload))
+        });
+        self.aggregates.iter().fold(events, |n, d| {
+            n.saturating_add(d.scope.capacity())
+                .saturating_add(d.key.capacity())
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct HistoryEvent {
     pub table: HistoryTable,
@@ -115,6 +157,8 @@ pub struct HistoryCoverage {
 
 #[derive(Debug, Error)]
 pub enum StorageError {
+    #[error("automatic snapshot would exceed its size budget")]
+    SnapshotBudget,
     #[error("snapshot: {0}")]
     Snapshot(String),
     #[error("snapshot I/O: {0}")]
@@ -188,6 +232,8 @@ impl Store {
     }
 
     fn initialize(mut conn: Connection) -> Result<Self, StorageError> {
+        // Keep the history and facts statements resident across transactions.
+        conn.set_prepared_statement_cache_capacity(32);
         conn.busy_timeout(Duration::from_secs(5))?;
         schema::initialize(&mut conn)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
@@ -685,8 +731,27 @@ fn write_aggregates(conn: &Connection, batches: &[BlockBatch]) -> rusqlite::Resu
         "INSERT INTO index_aggregate (scope, key, value) VALUES (?1, ?2, ?3)
          ON CONFLICT(scope, key) DO UPDATE SET value = value + excluded.value",
     )?;
-    for delta in batches.iter().flat_map(|batch| &batch.aggregates) {
-        stmt.execute(params![delta.scope, delta.key, delta.amount])?;
+    let deltas = || batches.iter().flat_map(|batch| &batch.aggregates);
+    // Preserve the original sequence for signed deltas, overflows and
+    // high-cardinality extensions. Nothing is written before that decision.
+    let mut totals = std::collections::BTreeMap::new();
+    let merged = batches.len() > 1
+        && deltas().all(|d| {
+            let total = totals.entry((&d.scope, &d.key)).or_insert(0i64);
+            let Some(next) = total.checked_add(d.amount) else {
+                return false;
+            };
+            *total = next;
+            d.amount >= 0 && totals.len() <= 32
+        });
+    if merged {
+        for ((scope, key), amount) in totals {
+            stmt.execute(params![scope, key, amount])?;
+        }
+    } else {
+        for d in deltas() {
+            stmt.execute(params![d.scope, d.key, d.amount])?;
+        }
     }
     Ok(())
 }

@@ -26,9 +26,12 @@ impl Index {
         let common = has(r::TRANSFER) && has(r::TEX) && has(r::BURN);
         let mut dia_ok = common && has(m::INSCRIPTION) && has(m::DIAMOND_MINT);
         let mut asset_ok = common && has(m::ASSET_CREATE);
-        let dia = self.diamonds.limits.enabled
-            && h > self.diamonds.pruned.max(self.diamonds.limits.prune_through);
-        let asset = self.assets.limits.enabled && (h > self.assets.pruned || self.max_pairs > 0);
+        let retain = |l: Limits, cut: u64| {
+            l.enabled && l.max_events > 0 && l.max_bytes > 0 && h > cut.max(l.prune_through)
+        };
+        let dia = retain(self.diamonds.limits, self.diamonds.pruned);
+        let asset_rows = retain(self.assets.limits, self.assets.pruned);
+        let asset = asset_rows || (self.assets.limits.enabled && self.max_pairs > 0);
         if !asset && !dia {
             return Ok(());
         }
@@ -43,6 +46,7 @@ impl Index {
             .map_or(usize::MAX, |d| d.cfg.max_pending_bytes);
         let mut staged = [0usize; 2];
         let mut oversized = [false; 2];
+        let mut counts = [0usize; 2];
         for (i, t) in record.transactions.iter().enumerate() {
             for (j, e) in t.events.iter().enumerate() {
                 let key = e.kind.selector();
@@ -170,6 +174,18 @@ impl Index {
                         }
                     }
                 };
+                // Holder candidates survive independent history pruning. Rows
+                // outside the retention window must never evict another scope.
+                if let Target::Asset(s) = target {
+                    if self.max_pairs > 0 {
+                        for a in [from, to].into_iter().flatten() {
+                            self.touch(s, a);
+                        }
+                    }
+                    if !asset_rows {
+                        continue;
+                    }
+                }
                 // Keep at most one bounded block staging area per scope.
                 // A block too large even by itself must never leave a suffix
                 // masquerading as complete history.
@@ -177,15 +193,17 @@ impl Index {
                     Target::Diamonds(names) => (0, History::<DiamondName>::charge(names.len())),
                     Target::Asset(_) => (1, History::<u64>::charge(1)),
                 };
-                if staged[scope] + cost > budget || oversized[scope] {
+                let limits = if scope == 0 {
+                    self.diamonds.limits
+                } else {
+                    self.assets.limits
+                };
+                counts[scope] += 1;
+                if staged[scope] + cost > budget.min(limits.max_bytes)
+                    || counts[scope] > limits.max_events
+                    || oversized[scope]
+                {
                     oversized[scope] = true;
-                    if let Target::Asset(s) = target
-                        && self.max_pairs > 0
-                    {
-                        for a in [from, to].into_iter().flatten() {
-                            self.touch(s, a)
-                        }
-                    }
                     continue;
                 }
                 staged[scope] += cost;
@@ -231,14 +249,7 @@ impl Index {
         for (row, target) in pending {
             match target {
                 Target::Diamonds(names) => self.diamonds.push(row, names),
-                Target::Asset(s) => {
-                    if self.max_pairs > 0 {
-                        for a in [row.from, row.to].into_iter().flatten() {
-                            self.touch(s, a);
-                        }
-                    }
-                    self.assets.push(row, Box::new([s]));
-                }
+                Target::Asset(s) => self.assets.push(row, Box::new([s])),
             }
         }
         Ok(())

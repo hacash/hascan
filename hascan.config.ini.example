@@ -86,7 +86,13 @@ inscription = true
 enable = true
 data_dir = ./hacash_scan_data
 synchronous = NORMAL
+# A hard ceiling per SQLite transaction. Item, byte and time limits can split it earlier.
 scan_batch_blocks = 200
+# Merge bulk notifications and defer expensive publications until quiet or drain.
+catchup = true
+# Keep three newly managed automatic ZIPs. Set false for exact interval archives.
+# Manual snapshots and legacy files are excluded from rotation.
+catchup_sparse_snapshots = true
 stop_at_height = 0
 pause = false
 snapshot_interval = 10000
@@ -94,7 +100,8 @@ restore_snapshot = 0
 
 # Bounded compressed history under data_dir/objects-v3.
 # Set enable=false here to use the original volatile object histories.
-# During long scans save every checkpoint_interval blocks and at scan end.
+# The long-scan interval remains an upper bound. Catch-up also checkpoints
+# at 4096 blocks or 30 seconds and flushes the tail on idle or graceful drain.
 [hascan.object_cache]
 enable = true
 max_disk_bytes = 16777216

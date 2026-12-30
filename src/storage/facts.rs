@@ -36,6 +36,47 @@ impl Activity {
     }
 }
 
+struct AccountChange {
+    diamonds: u64,
+    reward: u64,
+    fee: String,
+}
+
+impl AccountChange {
+    fn read(data: &Value) -> Option<Self> {
+        Some(Self {
+            diamonds: uint(&data["minted_diamond"]).unwrap_or_default(),
+            reward: uint(&data["block_reward"]).unwrap_or_default(),
+            fee: fee_decimal(&data["used_fee"])?,
+        })
+    }
+}
+
+// Fold the first 128 distinct addresses only. Consume at first occurrence
+// (never in map order) to preserve account IDs, timestamps and activity sections.
+// Use the sequential path for malformed inputs or overflowing counters.
+fn grouped_accounts(batches: &[BlockBatch]) -> Option<BTreeMap<&str, Option<AccountChange>>> {
+    let mut grouped = BTreeMap::<&str, Option<AccountChange>>::new();
+    for event in batches
+        .iter()
+        .flat_map(|b| &b.events)
+        .filter(|e| e.table == HistoryTable::Account)
+    {
+        let addr = event.payload["address"].as_str()?;
+        if let Some(Some(total)) = grouped.get_mut(addr) {
+            let change = AccountChange::read(&event.payload)?;
+            total.diamonds = total.diamonds.checked_add(change.diamonds)?;
+            total.reward = total.reward.checked_add(change.reward)?;
+            if change.fee != "0" {
+                total.fee = add_fee(&total.fee, &change.fee);
+            }
+        } else if grouped.len() < 128 {
+            grouped.insert(addr, Some(AccountChange::read(&event.payload)?));
+        }
+    }
+    Some(grouped)
+}
+
 pub(super) fn write(conn: &Connection, batches: &[BlockBatch]) -> Result<(), StorageError> {
     let Some(last) = batches.last() else {
         return Ok(());
@@ -43,6 +84,11 @@ pub(super) fn write(conn: &Connection, batches: &[BlockBatch]) -> Result<(), Sto
     let mut stats = BTreeMap::<&str, u64>::new();
     let mut sections = BTreeMap::<u64, Activity>::new();
     let mut query = Statements::new(conn)?;
+    let mut accounts = if batches.len() > 1 {
+        grouped_accounts(batches).unwrap_or_default()
+    } else {
+        BTreeMap::new()
+    };
 
     for batch in batches {
         let mut calls = 0;
@@ -56,7 +102,18 @@ pub(super) fn write(conn: &Connection, batches: &[BlockBatch]) -> Result<(), Sto
                 HistoryTable::Account => {
                     let address = required(data, "address", event.table)?;
                     let timestamp = uint(&data["timestamp"]).unwrap_or_default();
-                    if query.new_account(address, timestamp, data)? {
+                    let change = match accounts.get_mut(address) {
+                        Some(slot) => slot.take(),
+                        None => Some(AccountChange::read(data).ok_or(
+                            StorageError::MalformedFact {
+                                dataset: HistoryTable::Account,
+                                key: "used_fee",
+                            },
+                        )?),
+                    };
+                    if let Some(change) = change
+                        && query.new_account(address, timestamp, change)?
+                    {
                         activity.accounts += 1;
                     }
                     if data["script"].as_bool() == Some(true) && query.insert_directory(
@@ -222,14 +279,13 @@ impl<'a> Statements<'a> {
         &mut self,
         addr: &str,
         timestamp: u64,
-        data: &Value,
+        change: AccountChange,
     ) -> Result<bool, StorageError> {
-        let diamonds = uint(&data["minted_diamond"]).unwrap_or_default();
-        let reward = uint(&data["block_reward"]).unwrap_or_default();
-        let fee = fee_decimal(&data["used_fee"]).ok_or(StorageError::MalformedFact {
-            dataset: HistoryTable::Account,
-            key: "used_fee",
-        })?;
+        let AccountChange {
+            diamonds,
+            reward,
+            fee,
+        } = change;
         let inserted = self
             .insert_account
             .execute(params![addr, timestamp, diamonds, reward, fee])?

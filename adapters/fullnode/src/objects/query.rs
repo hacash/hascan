@@ -25,6 +25,31 @@ fn pct(n: u128, total: u64) -> String {
 }
 
 impl ObjectHistory {
+    /// An administrative rewrite may occur between stable height notifications.
+    /// Never serve the previous projection while waiting for the next scan.
+    pub fn live_query(
+        &self,
+        reader: &chain::ChainReader<MainnetChain>,
+        route: &str,
+        p: &Params,
+    ) -> QueryReply {
+        let Ok((revision, floor)) = reader.stable_blocks().and_then(|b| b.receipt_revision())
+        else {
+            return storage_error();
+        };
+        if let Ok(x) = self.0.try_read() {
+            if x.height > 0
+                && (x.revision != revision
+                    || floor.min(x.height) > x.diamonds.pruned.min(x.assets.pruned))
+            {
+                return QueryReply::error("busy", "receipt index requires refresh", None);
+            }
+        } else {
+            return QueryReply::error("busy", "object index updating", None);
+        }
+        self.query(route, p)
+    }
+
     pub fn query(&self, route: &str, p: &Params) -> QueryReply {
         if route == "prune" {
             if !valid(p, &["scope", "through"]) {
@@ -101,7 +126,7 @@ impl Index {
             return Value::Null;
         };
         let sum = m.balances.values().map(|&n| u128::from(n)).sum::<u128>();
-        let verified = sum == m.supply as u128 && m.supply != 0 && !self.overflow;
+        let verified = sum == m.supply as u128 && m.supply != 0 && !m.limited;
         let mut related = self
             .holdings
             .iter()
@@ -291,7 +316,7 @@ impl<K: ObjectKey> History<K> {
             }
             data["volume"] = json!(volume.to_string());
             data["distribution"] = index.distribution(s);
-            data["candidate_limit"] = json!(index.overflow);
+            data["candidate_limit"] = json!(index.limited(s));
         } else {
             data["continuous"] = json!(continuous);
         }

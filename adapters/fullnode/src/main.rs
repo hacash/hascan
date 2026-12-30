@@ -19,6 +19,8 @@ struct Settings {
     data_dir: PathBuf,
     synchronous: String,
     batch: usize,
+    catchup: bool,
+    sparse: bool,
     stop_at: u64,
     receipt_cache: ReceiptCacheConfig,
     objects: ObjectConfig,
@@ -55,6 +57,8 @@ fn parse(ini: &mut Ini<'_>, memory: bool) -> Ret<Settings> {
     if !matches!(synchronous.as_str(), "OFF" | "NORMAL" | "FULL" | "EXTRA") {
         return Err(section.invalid("synchronous"));
     }
+    let catchup = section.flag("catchup", true)?;
+    let sparse = section.flag("catchup_sparse_snapshots", true)?;
     let batch = section.value("scan_batch_blocks", 200usize)?;
     if !(1..=1000).contains(&batch) {
         return Err(section.invalid("scan_batch_blocks"));
@@ -127,6 +131,8 @@ fn parse(ini: &mut Ini<'_>, memory: bool) -> Ret<Settings> {
         data_dir,
         synchronous,
         batch,
+        catchup,
+        sparse,
         stop_at,
         receipt_cache,
         objects,
@@ -139,11 +145,13 @@ fn parse(ini: &mut Ini<'_>, memory: bool) -> Ret<Settings> {
 
 fn print(settings: &Settings) {
     println!(
-        "\n[hascan]\nenable = {}\ndata_dir = \"{}\"\nsynchronous = {}\nscan_batch_blocks = {}\nstop_at_height = {}\npause = {}\nsnapshot_interval = {}\nrestore_snapshot = {}",
+        "\n[hascan]\nenable = {}\ndata_dir = \"{}\"\nsynchronous = {}\nscan_batch_blocks = {}\ncatchup = {}\ncatchup_sparse_snapshots = {}\nstop_at_height = {}\npause = {}\nsnapshot_interval = {}\nrestore_snapshot = {}",
         settings.enabled,
         settings.data_dir.display(),
         settings.synchronous,
         settings.batch,
+        settings.catchup,
+        settings.sparse,
         settings.stop_at,
         settings.snapshots.pause,
         settings.snapshots.interval,
@@ -208,7 +216,10 @@ fn assemble(mut host: fullnode::FullnodeConfig, settings: Settings) -> Ret<fulln
                 settings.stop_at,
                 settings.snapshots,
             )
-            .map(|scan| scan.with_objects(history.clone()))
+            .map(|scan| {
+                scan.with_catchup(settings.catchup, settings.sparse)
+                    .with_objects(history.clone())
+            })
         });
     }
     let runtime = fullnode::tokio_host::build(host.runtime_config())?;
@@ -224,11 +235,11 @@ fn assemble(mut host: fullnode::FullnodeConfig, settings: Settings) -> Ret<fulln
                 queries.with_receipts(LiveReceipts::new(reader.clone(), settings.receipt_cache));
             let manual = ManualSnapshot {
                 path,
-                reader,
+                reader: reader.clone(),
                 last: Mutex::new(None),
             };
             let router = queries
-                .with_objects(move |route, params| objects.query(route, params))
+                .with_objects(move |route, params| objects.live_query(&reader, route, params))
                 .with_snapshot(move || manual.save());
             let listener = runtime
                 .block_on(runtime.bind(settings.address))

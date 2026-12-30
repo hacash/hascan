@@ -98,7 +98,9 @@ fn objects_mainnet() {
     assert_eq!(transfers, 1152228);
     assert_eq!(index.assets.gap, 0);
     assert_eq!(index.assets.rows.len(), 6972);
-    index.reconcile(state).unwrap();
+    index
+        .reconcile(state, |_| panic!("unexpected holder overflow"))
+        .unwrap();
     assert_eq!(index.holdings.len(), 18);
     assert_eq!(index.pairs, 237);
     for m in index.holdings.values() {
@@ -224,6 +226,7 @@ fn paging_pruning_gaps_and_unverified_supply() {
     x.holdings.insert(
         1025,
         Holdings {
+            limited: false,
             issuer: Some(Address::default()),
             supply: 30,
             balances: BTreeMap::from([(Address::default(), 20)]),
@@ -281,7 +284,7 @@ fn paging_pruning_gaps_and_unverified_supply() {
     let mut x = service.0.write().unwrap();
     x.max_pairs = 0;
     x.touch(1025, Address::from([1; 21]));
-    assert!(x.overflow);
+    assert!(x.limited(1025));
     assert!(x.distribution(1025).get("top").is_none());
 }
 
@@ -586,4 +589,250 @@ fn stricter_limits_reuse_anchor_and_cut_exact_page_boundaries() {
             .height,
         0
     );
+}
+
+#[test]
+fn excluded_asset_rows_never_prune_diamonds() {
+    use base::{
+        action::{ResolvedTransfer, TransferAsset},
+        types::BlockBuilder,
+    };
+    use engine::receipts::{self as r, ActionPath, Event, EventData, Features, TxReceipt};
+    use field::{AssetAmt, DiamondNameListMax200};
+    use mainnet::receipt as m;
+    let policy = mainnet::params::address_policy();
+    let genesis = mainnet::Mainnet.genesis().unwrap();
+    let mut builder = BlockBuilder::new(genesis.block().header);
+    builder.set_height(2);
+    builder
+        .push_transaction(genesis.block().txs[0].clone())
+        .unwrap();
+    builder.update_mrklroot();
+    let block = builder
+        .finalize(mainnet::block_hash, policy.context())
+        .unwrap();
+    for (holders, max_events, through) in [
+        (0, 0, 0),
+        (100, 0, 0),
+        (100, 100, 2),
+        (100, 100, 0),
+        (100, 10, 0),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = ObjectConfig::default();
+        cfg.asset.max_events = max_events;
+        cfg.asset.prune_through = through;
+        cfg.max_pairs = holders;
+        let svc = open_cache(&dir, cfg, cache());
+        let mut x = svc.0.write().unwrap();
+        x.height = 1;
+        if through == 0 && max_events == 100 {
+            x.assets.prune(2);
+        }
+        x.diamonds.push(
+            row(1, 0),
+            Box::new([DiamondName::from_readable("XXITVK").unwrap()]),
+        );
+        let mut events = Vec::new();
+        for i in 0..130 {
+            let (a, b) = (Address::from([1; 21]), Address::default());
+            let (from, to) = if i % 2 == 0 { (a, b) } else { (b, a) };
+            let asset = if i < 80 {
+                TransferAsset::Diamond(DiamondNameListMax200::from_readable("XXITVK").unwrap())
+            } else {
+                TransferAsset::Asset(AssetAmt {
+                    serial: Fold64::from(1025).unwrap(),
+                    amount: Fold64::from(1).unwrap(),
+                })
+            };
+            events.push(Event::new(
+                ActionPath::default(),
+                EventData::Transfer {
+                    transfer: ResolvedTransfer {
+                        from,
+                        to,
+                        asset,
+                        action_kind: if i < 80 { 5 } else { 17 },
+                    },
+                },
+            ));
+        }
+        let record = BlockReceipts {
+            block_hash: block.hash(),
+            features: Features::from_groups([
+                r::TRANSFER,
+                r::BURN,
+                r::TEX,
+                m::DIAMOND_MINT,
+                m::INSCRIPTION,
+                m::ASSET_CREATE,
+            ]),
+            transactions: vec![TxReceipt {
+                gas_used: 0,
+                gas_charged: 0,
+                events: events.into(),
+            }],
+            block_events: vec![],
+        };
+        x.apply(2, &record, || Ok(block.clone())).unwrap();
+        x.height = 2;
+        x.maintain().unwrap();
+        assert_eq!(x.diamonds.pruned, 0);
+        assert_eq!(x.diamonds.rows.len(), 81);
+        assert!(x.assets.rows.is_empty());
+        assert_eq!(x.pairs, if holders > 0 { 2 } else { 0 });
+        assert!(x.diamonds.bytes <= cache().max_pending_bytes);
+    }
+}
+
+#[test]
+fn holder_recovery_is_batch_independent_and_isolates_real_limits() {
+    use base::corestate::{asset_key, balance_key};
+    use field::{AssetAmt, AssetSmelt, Balance, Encode};
+    let policy = mainnet::params::address_policy();
+    let addr = |i| {
+        let mut a = [0; 21];
+        a[20] = i;
+        Address::from(a)
+    };
+    let cfg = ObjectConfig {
+        max_pairs: 2,
+        ..Default::default()
+    };
+    let serial = Fold64::from(1025).unwrap();
+    let n = Fold64::from(100).unwrap();
+    let meta = AssetSmelt {
+        serial,
+        supply: n,
+        issuer: addr(1),
+        decimal: Default::default(),
+        ticket: Default::default(),
+        name: Default::default(),
+    };
+    let mut b = Balance::default();
+    b.asset_set(AssetAmt { serial, amount: n }).unwrap();
+    for live in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = open_cache(&dir, cfg, cache());
+        let mut x = svc.0.write().unwrap();
+        for i in 1u8..=3 {
+            if i > 1 {
+                x.touch(1025, addr(i - 1));
+            }
+            x.touch(1025, addr(i));
+            x.height = i as u64;
+            x.hash = [i; 32];
+            if live || i == 3 {
+                let st = MemState::new(policy.context());
+                st.put(asset_key(&serial), meta.encode());
+                st.put(balance_key(&addr(i)).to_vec(), b.encode());
+                x.reconcile(CoreStateRead::wrap(&st), |visit| {
+                    assert!(!live);
+                    visit(&balance_key(&addr(i)), &b.encode())
+                })
+                .unwrap();
+            }
+        }
+        assert_eq!(x.distribution(1025)["balance_sum"], "100");
+        assert_eq!(x.distribution(1025)["verified"], true);
+        assert_eq!(x.pairs, 1);
+        // A different serial really does exceed the remaining capacity.
+        let other = x.holdings.entry(1026).or_default();
+        other.supply = 100;
+        other.issuer = Some(addr(7));
+        other.balances.insert(addr(8), 50);
+        x.pairs += 1;
+        x.touch(1026, addr(9));
+        x.commit().unwrap();
+        drop(x);
+        drop(svc);
+        let svc = open_cache(&dir, cfg, cache());
+        let x = svc.0.read().unwrap();
+        assert!(x.limited(1026));
+        assert_eq!(x.distribution(1026)["verified"], false);
+        assert!(!x.limited(1025));
+        assert_eq!(x.distribution(1025)["verified"], true);
+        assert_eq!(x.pairs, 2);
+    }
+}
+
+#[test]
+fn receipt_revision_invalidates_only_incompatible_checkpoints() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = |revision| {
+        let svc = ObjectHistory::persistent(Default::default(), dir.path(), cache()).unwrap();
+        let mut x = svc.0.write().unwrap();
+        x.bind_revision([revision; 16]).unwrap();
+        x.restore([7; 32], 999, |h| Ok([h as u8; 32])).unwrap();
+        drop(x);
+        svc
+    };
+    let svc = open(1);
+    add_rows(&svc, 300);
+    drop(svc);
+    let svc = open(1);
+    assert_eq!(svc.0.read().unwrap().height, 300);
+    drop(svc);
+    let svc = open(2);
+    assert_eq!(svc.0.read().unwrap().height, 0);
+    add_rows(&svc, 300);
+    let mut x = svc.0.write().unwrap();
+    x.diamonds.temporary = 50;
+    x.bind_revision([3; 16]).unwrap();
+    assert_eq!(x.height, 0);
+    assert_eq!(x.diamonds.temporary, 50);
+    assert!(x.diamonds.segments.is_empty());
+    assert!(x.assets.rows.is_empty());
+}
+
+#[test]
+fn active_address_ceiling_is_independent_of_candidate_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = open_cache(&dir, ObjectConfig::default(), CacheConfig::default());
+    for end in [4096, 4097] {
+        let mut x = svc.0.write().unwrap();
+        for h in x.height + 1..=end {
+            let mut r = row(h, 0);
+            let mut a = [0u8; 21];
+            a[13..].copy_from_slice(&h.to_be_bytes());
+            r.from = Some(Address::from(a));
+            r.to = None;
+            x.assets.push(r, Box::new([1025]));
+            x.height = h;
+            x.maintain().unwrap();
+        }
+        drop(x);
+        let data = svc
+            .query("asset/analysis", &[("serial".into(), "1025".into())])
+            .data
+            .unwrap();
+        assert_eq!(data["candidate_limit"], false);
+        if end == 4096 {
+            assert_eq!(data["active_addresses"], 4096);
+            assert!(data.get("active_address_limit").is_none());
+        } else {
+            assert!(data["active_addresses"].is_null());
+            assert_eq!(data["active_address_limit"], true);
+        }
+    }
+}
+
+#[test]
+fn catchup_checkpoint_bounds_survive_interrupted_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = open_cache(&dir, Default::default(), cache());
+    add_rows(&svc, 20);
+    let saved = view(&svc, true);
+    {
+        let mut x = svc.0.write().unwrap();
+        assert!(!x.catchup_due());
+        x.height += 4095;
+        assert!(!x.catchup_due());
+        x.height += 1;
+        assert!(x.catchup_due());
+    }
+    drop(svc);
+    let restart = open_cache(&dir, Default::default(), cache());
+    assert_eq!(view(&restart, true), saved);
+    assert_eq!(restart.0.read().unwrap().height, 20);
 }

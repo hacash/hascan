@@ -9,7 +9,7 @@ use std::{
     sync::Mutex,
 };
 type Result<T> = io::Result<T>;
-const MAGIC: &[u8; 8] = b"HACOBJ03";
+const MAGIC: &[u8; 8] = b"HACOBJ04";
 const CURRENT: &str = "current";
 const TEMP: &str = "current.new";
 const MAX_META: usize = 2 << 20;
@@ -61,6 +61,7 @@ pub(super) struct Disk {
     pub cfg: CacheConfig,
     pub ready: bool,
     pub saved: u64,
+    last_save: std::time::Instant,
     genesis: [u8; 32],
     next: u64,
     files: BTreeMap<u64, usize>,
@@ -86,6 +87,7 @@ impl ObjectHistory {
                 cfg,
                 ready: false,
                 saved: 0,
+                last_save: std::time::Instant::now(),
                 genesis: [0; 32],
                 next: 1,
                 files: BTreeMap::new(),
@@ -420,11 +422,12 @@ impl Index {
         put(&mut b, d.cfg.max_disk_bytes as u64);
         put(&mut b, self.max_pairs as u64);
         b.extend(d.genesis);
+        b.extend(self.revision);
         put(&mut b, self.height);
         b.extend(self.hash);
         put(&mut b, self.tip_time.unwrap_or(0));
         put(&mut b, self.verified_at.map_or(0, |h| h + 1));
-        put(&mut b, self.overflow as u64);
+        put(&mut b, self.omitted as u64);
         put(&mut b, self.holdings.len() as u64);
         for (&s, m) in &self.holdings {
             put(&mut b, s);
@@ -432,6 +435,7 @@ impl Index {
             if let Some(a) = m.issuer {
                 b.extend(a.as_bytes())
             }
+            put(&mut b, m.limited as u64);
             put(&mut b, m.supply);
             put(&mut b, m.balances.len() as u64);
             for (a, n) in &m.balances {
@@ -505,12 +509,15 @@ impl Index {
         if b.num()? != self.max_pairs as u64 || b.fixed::<32>()? != d.genesis {
             return Err(bad());
         }
+        if b.fixed::<16>()? != self.revision {
+            return Err(bad());
+        }
         self.height = b.num()?;
         self.hash = b.fixed()?;
         let t = b.num()?;
         self.tip_time = (t != 0).then_some(t);
         self.verified_at = b.num()?.checked_sub(1);
-        self.overflow = b.count(1)? != 0;
+        self.omitted = b.count(1)? != 0;
         for _ in 0..b.count(self.max_pairs)? {
             let s = b.num()?;
             let issuer = if b.count(1)? == 1 {
@@ -518,6 +525,7 @@ impl Index {
             } else {
                 None
             };
+            let limited = b.count(1)? != 0;
             let supply = b.num()?;
             let mut balances = BTreeMap::new();
             for _ in 0..b.count(self.max_pairs - self.pairs)? {
@@ -531,6 +539,7 @@ impl Index {
             self.holdings.insert(
                 s,
                 Holdings {
+                    limited,
                     issuer,
                     supply,
                     balances,
@@ -546,6 +555,30 @@ impl Index {
         b.done()?;
         Ok(changed)
     }
+    pub(super) fn bind_revision(&mut self, revision: [u8; 16]) -> Ret<()> {
+        if self.revision == revision {
+            return Ok(());
+        }
+        if self.height != 0 {
+            // Keep the lock, file sequence and process-local pruning policy.
+            // Retire the old manifest before reusing any of its disk budget.
+            let mut fresh = Index::empty(self.config);
+            fresh.max_pairs = self.max_pairs;
+            fresh.diamonds.temporary = self.diamonds.temporary;
+            fresh.assets.temporary = self.assets.temporary;
+            if let Some(d) = &mut self.disk {
+                d.forget().map_err(error)?;
+                d.sweep(&BTreeSet::new()).map_err(error)?;
+                d.saved = 0;
+                fresh.diamonds.paged = true;
+                fresh.assets.paged = true;
+            }
+            fresh.disk = self.disk.take();
+            *self = fresh;
+        }
+        self.revision = revision;
+        Ok(())
+    }
     pub(super) fn restore(
         &mut self,
         genesis: [u8; 32],
@@ -559,6 +592,7 @@ impl Index {
             let start = std::time::Instant::now();
             let mut fresh = Index::empty(self.config);
             fresh.max_pairs = self.max_pairs;
+            fresh.revision = self.revision;
             let read = if d.used() <= d.cfg.max_disk_bytes {
                 fresh.read_snapshot(d)
             } else {
@@ -630,6 +664,7 @@ impl Index {
         d.sync()?;
         d.current = alloc(bytes.len());
         d.saved = self.height;
+        d.last_save = std::time::Instant::now();
         d.sweep(&live)
     }
     pub(super) fn commit(&mut self) -> Ret<()> {
@@ -693,6 +728,13 @@ impl Index {
         }
         Ok(())
     }
+    pub(super) fn catchup_due(&self) -> bool {
+        self.disk.as_ref().is_some_and(|d| {
+            self.height.saturating_sub(d.saved) >= 4096
+                || (self.height > d.saved && d.last_save.elapsed().as_secs() >= 30)
+        })
+    }
+
     pub(super) fn maintain(&mut self) -> Ret<()> {
         let Some(d) = self.disk.as_ref() else {
             return Ok(());

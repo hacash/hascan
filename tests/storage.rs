@@ -825,3 +825,94 @@ fn synthetic_storage_benchmark() {
         Some(BLOCKS as i64)
     );
 }
+
+#[test]
+fn grouped_signed_or_overflowing_deltas_preserve_order_and_rollback() {
+    let policy = RetentionPolicy::default();
+    let mut db = Store::open_in_memory().unwrap();
+    db.apply_block(&block(1, vec![], i64::MAX), 1, &policy)
+        .unwrap();
+    // A net zero must not mask overflow at an intermediate height.
+    assert!(matches!(
+        db.apply_blocks(&[block(2, vec![], 1), block(3, vec![], -1)], 1, &policy),
+        Err(StorageError::Sql(_))
+    ));
+    assert_eq!(db.checkpoint().unwrap().unwrap().height, 1);
+    let mut many = block(2, vec![], -10);
+    for i in 0..40 {
+        many.aggregates.push(AggregateDelta {
+            scope: "other".into(),
+            key: i.to_string(),
+            amount: i,
+        });
+    }
+    db.apply_blocks(&[many, block(3, vec![], 1)], 1, &policy)
+        .unwrap();
+    assert_eq!(
+        db.aggregate("account", "alice").unwrap(),
+        Some(i64::MAX - 9)
+    );
+    assert_eq!(db.aggregate("other", "39").unwrap(), Some(39));
+    let mut db = Store::open_in_memory().unwrap();
+    assert!(
+        db.apply_blocks(
+            &[block(1, vec![], i64::MAX), block(2, vec![], 1)],
+            1,
+            &policy
+        )
+        .is_err()
+    );
+    assert!(db.checkpoint().unwrap().is_none());
+}
+
+#[test]
+fn grouped_accounts_preserve_ids_first_section_timestamp_and_exact_fees() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("grouped.db");
+    let mut db = Store::open(&path).unwrap();
+    let account = |a: &str, t: u64, fee: &str| {
+        event(
+            HistoryTable::Account,
+            json!({"address":a,"timestamp":t,"block_reward":2,"minted_diamond":1,"used_fee":fee}),
+        )
+    };
+    let first = block(
+        2000,
+        vec![account("z", 1, "0.2"), account("a", 2, "0.1")],
+        0,
+    );
+    let mut accounts: Vec<_> = (0..136)
+        .map(|i| account(&format!("new{i}"), 3, "0"))
+        .collect();
+    accounts.extend([
+        account("new135", 4, "0.012"),
+        account("z", 5, "1e-20"),
+        account("z", 6, "0.3"),
+    ]);
+    let second = block(2001, accounts, 0);
+    db.apply_blocks(&[first, second], 2000, &RetentionPolicy::default())
+        .unwrap();
+    let sql = rusqlite::Connection::open(&path).unwrap();
+    let r:(i64,i64,i64,i64,String)=sql.query_row("SELECT id,timestamp,minted_diamond,block_reward,used_fee FROM query_account JOIN account_id USING(address) WHERE address='z'",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).unwrap();
+    assert_eq!(r, (1, 1, 3, 6, "0.50000000000000000001".into()));
+    assert_eq!(
+        sql.query_row(
+            "SELECT used_fee FROM query_account WHERE address='new135'",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "0.012"
+    );
+    for (section, count) in [(1, 2), (2, 136)] {
+        assert_eq!(
+            sql.query_row(
+                "SELECT accounts FROM query_activity WHERE section=?1",
+                [section],
+                |r| r.get::<_, i32>(0)
+            )
+            .unwrap(),
+            count
+        );
+    }
+}

@@ -570,11 +570,13 @@ pub(super) fn block_summary(ctx: &Snapshot<'_>, params: &Params<'_>) -> QueryRes
         .next()
         .filter(|event| event.height == height)
         .and_then(|event| {
-            event
+            let mut summary = event
                 .payload
                 .get("summary")
-                .filter(|summary| summary.is_object())
-                .cloned()
+                .filter(|s| s.is_object())?
+                .clone();
+            summary["block_hash"] = event.payload["hash"].clone();
+            Some(summary)
         });
     let Some(mut data) = data else {
         coverage.state = CoverageState::Unavailable;

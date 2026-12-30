@@ -159,6 +159,7 @@ listen_port={api_port}
             assert page["data"]["scope"] == page["coverage"]["scope"] == "top_level_declarations"
             summary = query(api_port, "/v1/query/block/summary?height=1")
             assert summary["ok"] and summary["data"]["height"] == 1, summary
+            assert summary["data"]["block_hash"] == query(node_port, "/block?height=1")["hash"]
             assert not list(Path(tmp).rglob("*.receipts.sqlite3*"))
             unstable = query(api_port, f"/v1/query/receipt/block?height={stable+1}", expected=409)
             assert unstable["coverage"]["reason"] == "not_scanned"

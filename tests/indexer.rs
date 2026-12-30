@@ -315,3 +315,28 @@ fn rejects_zero_batch_limits_before_reading_blocks() {
     assert!(source.blocks_read.borrow().is_empty());
     assert!(source.hashes_read.borrow().is_empty());
 }
+
+#[test]
+fn whole_block_memory_and_age_budgets_bound_pending_work() {
+    for (bytes, age) in [
+        (1, std::time::Duration::MAX),
+        (usize::MAX, std::time::Duration::ZERO),
+    ] {
+        let source = Chain::new(5);
+        source.broken_parent_at.set(Some(3));
+        let mut store = Store::open_in_memory().unwrap();
+        let result = Indexer::new(&source, &mut store, IndexPolicy::default())
+            .with_batch_budget(bytes, age)
+            .run();
+        assert!(matches!(
+            result,
+            Err(IndexError::ParentMismatch { height: 3 })
+        ));
+        assert_eq!(store.checkpoint().unwrap().unwrap().height, 2);
+        source.broken_parent_at.set(None);
+        Indexer::new(&source, &mut store, IndexPolicy::default())
+            .run()
+            .unwrap();
+        assert_eq!(store.aggregate("chain", "blocks").unwrap(), Some(5));
+    }
+}

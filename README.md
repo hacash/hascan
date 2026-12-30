@@ -2,6 +2,8 @@
 
 A stable-chain index library for the Hacash block explorer. During a scan it commits adjacent blocks in batches and writes history, aggregates, pruning, and checkpoints within a single SQLite transaction. Use a new SQLite path to build the database from chain data; full-chain mode starts at height 1. `Store::open` returns an error when it encounters another database format. The main library can be built on its own, and the explorer host supplies the data source through `BlockSource`.
 
+For the integrated full node, see [catch-up scheduling, backups and limits](docs/catchup/README.md).
+
 ## Scanning and retention
 
 | Configuration | Scan range | Retention range |

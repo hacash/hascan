@@ -14,11 +14,20 @@ macro_rules! columns {
         }
 
         impl $name {
-            fn read(db: &Connection, sql: &str) -> Result<Self> {
+            fn read(db: &Connection, budget: &mut usize, sql: &str) -> Result<Self> {
                 let mut stmt = db.prepare(sql)?;
                 let mut rows = stmt.query([])?;
                 let mut columns = Self::default();
                 while let Some(row) = rows.next()? {
+                    // Charge column capacity growth and owned strings before
+                    // allocating them. No history payloads are materialized.
+                    let mut charge = 2 * (size_of::<$key_ty>() $(+ size_of::<$ty>())+);
+                    for i in 0..row.as_ref().column_count() {
+                        if let rusqlite::types::ValueRef::Text(s) = row.get_ref(i)? {
+                            charge = charge.saturating_add(16 + s.len());
+                        }
+                    }
+                    *budget = budget.checked_sub(charge).ok_or(super::StorageError::SnapshotBudget)?;
                     columns.$key.push(row.get(stringify!($key))?);
                     $(columns.$field.push(row.get(stringify!($field))?);)+
                 }
@@ -94,9 +103,10 @@ pub(super) struct DataV1 {
 }
 
 impl History {
-    fn capture(db: &Connection) -> Result<Self> {
+    fn capture(db: &Connection, budget: &mut usize) -> Result<Self> {
         let saved = Self::read(
             db,
+            budget,
             "SELECT table_id,last_seq,total_bytes FROM history_retention
              WHERE first_seq=1 AND prefix_bytes=0 AND incomplete_through_height IS NULL
              ORDER BY table_id",
@@ -110,7 +120,8 @@ impl History {
 
     fn validate(&self, db: &Connection, height: u64) -> Result<()> {
         self.check_lengths()?;
-        let current = Self::capture(db)?;
+        let mut budget = usize::MAX;
+        let current = Self::capture(db, &mut budget)?;
         require(
             self.table_id == current.table_id,
             "incompatible history table list",
@@ -161,29 +172,41 @@ impl History {
 }
 
 impl DataV1 {
-    pub(super) fn capture(db: &Connection) -> Result<Self> {
+    pub(super) fn capture(db: &Connection, mut budget: usize) -> Result<Self> {
         Ok(Self {
             accounts: Accounts::read(
                 db,
+                &mut budget,
                 "SELECT id-lag(id,1,0) OVER (ORDER BY id) AS id_delta,
                  timestamp,minted_diamond,block_reward,used_fee
                  FROM query_account LEFT JOIN account_id USING(address) ORDER BY id",
             )?,
-            aggregates: Aggregates::read(db, "SELECT scope,key,value FROM index_aggregate")?,
+            aggregates: Aggregates::read(
+                db,
+                &mut budget,
+                "SELECT scope,key,value FROM index_aggregate",
+            )?,
             directory: Directory::read(
                 db,
+                &mut budget,
                 "SELECT table_id,entity,height,ordinal,CAST(payload AS TEXT) AS payload FROM query_directory",
             )?,
             contracts: Contracts::read(
                 db,
+                &mut budget,
                 "SELECT address,calls,first_height,last_height FROM query_contract_calls",
             )?,
-            recent: Recent::read(db, "SELECT height,calls FROM query_recent_calls")?,
+            recent: Recent::read(
+                db,
+                &mut budget,
+                "SELECT height,calls FROM query_recent_calls",
+            )?,
             activity: Activity::read(
                 db,
+                &mut budget,
                 "SELECT section,accounts,transactions,hac_count,hac_volume,sat_count,sat_volume,hacd_count,hacd_volume FROM query_activity",
             )?,
-            history: History::capture(db)?,
+            history: History::capture(db, &mut budget)?,
         })
     }
 

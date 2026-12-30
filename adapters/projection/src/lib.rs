@@ -25,6 +25,7 @@ pub fn project_range(
     end: u64,
 ) -> Result<std::collections::VecDeque<BlockBatch>, SourceError> {
     let mut blocks = std::collections::VecDeque::new();
+    let mut projector = Projector::default();
     if raw.is_empty() {
         return Err(SourceError::MissingStable(height));
     }
@@ -38,7 +39,7 @@ pub fn project_range(
         if height > end || consumed == 0 || block.block().header.height != height {
             return Err(SourceError::AnchorMismatch(height));
         }
-        blocks.push_back(block_events(&block)?);
+        blocks.push_back(projector.block_events(&block)?);
         raw = &raw[consumed..];
         height = next_height(height)?;
     }
@@ -117,113 +118,195 @@ struct ProjectionBlock {
 }
 
 pub fn block_events(sealed: &BlockRef) -> Result<BlockBatch, SourceError> {
-    let block = sealed.block();
-    let header = &block.header;
-    let mut projection = ProjectionBlock {
-        height: header.height,
-        timestamp: header.timestamp.value(),
-        accounts: BTreeMap::new(),
-        summary: Summary::default(),
-        events: Vec::new(),
-        proofs: Vec::new(),
-        aggregates: Vec::new(),
-    };
-    let tx_count = block.txs.len().saturating_sub(1);
-    let mut miner = None;
-    let mut reward = None;
-    let mut message = String::new();
-    let mut tx_ids = Vec::with_capacity(block.txs.len());
-    for (tx_index, tx_ref) in block.txs.iter().enumerate() {
-        let tx = tx_ref.tx();
-        let id = tx_ref.id().to_hex();
-        let main = tx.main();
-        let addresses = tx.addrs();
-        if tx_index == 0 {
-            if let Some(author) = tx.author() {
-                let account = projection.accounts.entry(author).or_default();
-                if let Some(value) = tx.block_reward() {
-                    account.reward = value.to_mei_u64().map_err(decode_error)?;
-                    reward = Some(value.to_fin_string());
+    Projector::default().block_events(sealed)
+}
+
+/// Scoped to one stable scan or wire page. Retains no blocks or transaction data.
+#[derive(Default)]
+pub struct Projector {
+    names: BTreeMap<Address, String>,
+}
+
+impl Projector {
+    fn render(&mut self, address: &Address) -> String {
+        if let Some(s) = self.names.get(address) {
+            return s.clone();
+        }
+        let s = address.to_readable();
+        if self.names.len() == 128 {
+            self.names.clear();
+        }
+        self.names.insert(*address, s.clone());
+        s
+    }
+
+    pub fn block_events(&mut self, sealed: &BlockRef) -> Result<BlockBatch, SourceError> {
+        let block = sealed.block();
+        let header = &block.header;
+        let mut projection = ProjectionBlock {
+            height: header.height,
+            timestamp: header.timestamp.value(),
+            accounts: BTreeMap::new(),
+            summary: Summary::default(),
+            events: Vec::new(),
+            proofs: Vec::new(),
+            aggregates: Vec::new(),
+        };
+        let tx_count = block.txs.len().saturating_sub(1);
+        let mut miner = None;
+        let mut reward = None;
+        let mut message = String::new();
+        let mut tx_ids = Vec::with_capacity(tx_count);
+        for (tx_index, tx_ref) in block.txs.iter().enumerate() {
+            let tx = tx_ref.tx();
+            let id = tx_ref.id().to_hex();
+            let main = tx.main();
+            let addresses = tx.addrs();
+            if tx_index == 0 {
+                if let Some(author) = tx.author() {
+                    let account = projection.accounts.entry(author).or_default();
+                    if let Some(value) = tx.block_reward() {
+                        account.reward = value.to_mei_u64().map_err(decode_error)?;
+                        reward = Some(value.to_fin_string());
+                    }
+                    miner = Some(self.render(&author));
                 }
-                miner = Some(author.to_readable());
+                if let Some(value) = tx.block_message() {
+                    message = left_readable_string(value.as_ref());
+                }
+            } else {
+                let account = projection.accounts.entry(main).or_default();
+                add_amount(&mut account.fee, tx.fee())?;
+                add_amount(&mut projection.summary.fee, tx.fee())?;
             }
-            if let Some(value) = tx.block_message() {
-                message = left_readable_string(value.as_ref());
+            let mut actions = Vec::with_capacity(tx.actions().len());
+            let mut needs_wire = false;
+            for (action_index, action) in tx.actions().iter().enumerate() {
+                projection.action(
+                    action,
+                    &main,
+                    &addresses,
+                    &id,
+                    (tx_index, action_index),
+                    self,
+                )?;
+                match describe_action(action) {
+                    Ok(value) => actions.push(value),
+                    Err(error) => {
+                        needs_wire = true;
+                        eprintln!(
+                            "retained wire for {} at block {} transaction {tx_index} action {action_index}: {error}",
+                            action.name(),
+                            header.height
+                        );
+                        let mut wire = Vec::with_capacity(action.size());
+                        action.encode_to(&mut wire);
+                        actions.push(json!({"kind":action.kind(), "name":action.name(), "wire":wire.as_slice().to_hex()}));
+                    }
+                }
             }
+            // Move the nested values into their final rows. json! would serialize
+            // already built action values and allocate another copy of every key.
+            let hash = if tx_ref.hash() == tx_ref.id() {
+                id.clone()
+            } else {
+                tx_ref.hash().to_hex()
+            };
+            if tx_index != 0 {
+                tx_ids.push(Value::String(id.clone()));
+            }
+            let mut tx_data = row([
+                ("height", header.height.into()),
+                ("id", id.into()),
+                ("hash", hash.into()),
+                ("tx_index", tx_index.into()),
+                ("timestamp", tx.timestamp().value().into()),
+                ("type", tx.ty().into()),
+                ("main_address", self.render(&main).into()),
+                (
+                    "addresses",
+                    Value::Array(addresses.iter().map(|a| self.render(a).into()).collect()),
+                ),
+                ("fee", tx.fee().to_fin_string().into()),
+                ("fee_paid", tx.fee_pay().to_fin_string().into()),
+                ("coinbase", (tx_index == 0).into()),
+                ("size", tx_ref.bytes().len().into()),
+                ("actions", Value::Array(actions)),
+            ]);
+            if needs_wire {
+                tx_data["wire"] = json!(tx_ref.bytes().as_ref().to_hex());
+            }
+            projection.event(HistoryTable::Transaction, tx_data);
+        }
+        for (address, account) in std::mem::take(&mut projection.accounts) {
+            projection.event(
+                HistoryTable::Account,
+                json!({
+                    "address": self.render(&address), "timestamp": projection.timestamp,
+                    "minted_diamond": account.minted, "block_reward": account.reward,
+                    "used_fee": account.fee.to_unit_string("mei"),
+                    "script": mainnet::params::address_policy().is_scriptmh(&address),
+                }),
+            );
+        }
+        projection.events.append(&mut projection.proofs);
+        let summary = if tx_count == 0 && projection.summary.kinds.is_empty() {
+            static EMPTY: std::sync::LazyLock<Value> =
+                std::sync::LazyLock::new(|| Summary::default().json(0, 0));
+            let mut value = EMPTY.clone();
+            value["height"] = header.height.into();
+            value
         } else {
-            let account = projection.accounts.entry(main).or_default();
-            add_amount(&mut account.fee, tx.fee())?;
-            add_amount(&mut projection.summary.fee, tx.fee())?;
-            tx_ids.push(id.clone());
-        }
-        let mut actions = Vec::with_capacity(tx.actions().len());
-        let mut needs_wire = false;
-        for (action_index, action) in tx.actions().iter().enumerate() {
-            projection.action(action, &main, &addresses, &id, tx_index, action_index)?;
-            match describe_action(action) {
-                Ok(value) => actions.push(value),
-                Err(error) => {
-                    needs_wire = true;
-                    eprintln!(
-                        "retained wire for {} at block {} transaction {tx_index} action {action_index}: {error}",
-                        action.name(),
-                        header.height
-                    );
-                    let mut wire = Vec::with_capacity(action.size());
-                    action.encode_to(&mut wire);
-                    actions.push(json!({"kind":action.kind(), "name":action.name(), "wire":wire.as_slice().to_hex()}));
-                }
-            }
-        }
-        let mut tx_data = json!({
-            "height": header.height, "id": id, "hash": tx_ref.hash().to_hex(),
-            "tx_index": tx_index, "timestamp": tx.timestamp().value(), "type": tx.ty(),
-            "main_address": main.to_readable(), "addresses": addresses.iter().map(Address::to_readable).collect::<Vec<_>>(),
-            "fee": tx.fee().to_fin_string(), "fee_paid": tx.fee_pay().to_fin_string(),
-            "coinbase": tx_index == 0, "size": tx_ref.bytes().len(), "actions": actions,
-        });
-        if needs_wire {
-            tx_data["wire"] = json!(tx_ref.bytes().as_ref().to_hex());
-        }
-        projection.event(HistoryTable::Transaction, tx_data);
-    }
-    for (address, account) in std::mem::take(&mut projection.accounts) {
+            projection.summary.json(header.height, tx_count)
+        };
         projection.event(
-            HistoryTable::Account,
-            json!({
-                "address": address.to_readable(), "timestamp": projection.timestamp,
-                "minted_diamond": account.minted, "block_reward": account.reward,
-                "used_fee": account.fee.to_unit_string("mei"), "script": mainnet::params::address_policy().is_scriptmh(&address),
-            }),
+            HistoryTable::Block,
+            row([
+                ("height", header.height.into()),
+                ("hash", sealed.hash().to_hex().into()),
+                ("prevhash", header.prev_hash.to_hex().into()),
+                ("mrklroot", header.mrkl_root.to_hex().into()),
+                ("timestamp", projection.timestamp.into()),
+                ("time", projection.timestamp.into()),
+                ("version", header.version.into()),
+                ("nonce", header.nonce.into()),
+                ("difficulty", header.difficulty.into()),
+                ("message", message.clone().into()),
+                ("msg", message.into()),
+                ("miner", miner.into()),
+                ("reward", reward.into()),
+                ("transaction", tx_count.into()),
+                ("txs", tx_count.into()),
+                ("tx_ids", Value::Array(tx_ids)),
+                ("summary", summary),
+            ]),
         );
+        projection.aggregate("chain", "blocks", 1);
+        if tx_count != 0 {
+            projection.aggregate("chain", "transactions", tx_count as i64);
+        }
+        Ok(BlockBatch {
+            height: header.height,
+            hash: *sealed.hash().as_array(),
+            parent_hash: *header.prev_hash.as_array(),
+            events: projection.events,
+            aggregates: projection.aggregates,
+        })
     }
-    projection.events.append(&mut projection.proofs);
-    let summary = projection.summary.json(header.height, tx_count);
-    projection.event(HistoryTable::Block, json!({
-        "height":header.height, "hash": sealed.hash().to_hex(), "prevhash": header.prev_hash.to_hex(),
-        "mrklroot": header.mrkl_root.to_hex(), "timestamp": projection.timestamp, "time":projection.timestamp,
-        "version":header.version, "nonce":header.nonce, "difficulty":header.difficulty,
-        "message":message, "msg":message, "miner":miner, "reward":reward,
-        "transaction": tx_count, "txs": tx_count, "tx_ids": tx_ids, "summary":summary,
-    }));
-    projection.aggregate("chain", "blocks", 1);
-    if tx_count != 0 {
-        projection.aggregate("chain", "transactions", tx_count as i64);
+}
+
+fn row<const N: usize>(fields: [(&str, Value); N]) -> Value {
+    let mut data = serde_json::Map::with_capacity(N);
+    for (key, value) in fields {
+        data.insert(key.to_owned(), value);
     }
-    Ok(BlockBatch {
-        height: header.height,
-        hash: *sealed.hash().as_array(),
-        parent_hash: *header.prev_hash.as_array(),
-        events: projection.events,
-        aggregates: projection.aggregates,
-    })
+    Value::Object(data)
 }
 
 fn describe_action(action: &MainnetAction) -> serde_json::Result<Value> {
     let mut output = Json::new();
     action.to_json(&mut output);
-    output.finish();
-    serde_json::from_str(&output.to_string())
+    serde_json::from_str(&output.into_string())
 }
 
 impl ProjectionBlock {
@@ -233,8 +316,8 @@ impl ProjectionBlock {
         main: &Address,
         addresses: &[Address],
         tx_id: &str,
-        tx_index: usize,
-        action_index: usize,
+        (tx_index, action_index): (usize, usize),
+        projector: &mut Projector,
     ) -> Result<(), SourceError> {
         let kind = action.kind();
         *self.summary.kinds.entry(kind).or_default() += 1;
@@ -293,7 +376,7 @@ impl ProjectionBlock {
                 json!({
                     "height": self.height, "timestamp": self.timestamp, "kind": kind,
                     "tx_index": tx_index, "tx_id": tx_id, "action_index": action_index,
-                    "from": from.to_readable(), "to": to.to_readable(), "coin_type": counted.0,
+                    "from": projector.render(&from), "to": projector.render(&to), "coin_type": counted.0,
                     "asset": counted.1, "coin_amt": counted.2, "amount": counted.3,
                     "diamonds": counted.4, "serial": counted.5,
                 }),
@@ -317,7 +400,7 @@ impl ProjectionBlock {
                     channel.right_bill.amount.to_fin_string()
                 );
                 self.event(HistoryTable::DefiOperate, json!({
-                    "kind": 1, "height": self.height, "addr1": left.to_readable(), "addr2": right.to_readable(),
+                    "kind": 1, "height": self.height, "addr1": projector.render(&left), "addr2": projector.render(&right),
                     "tarid": channel.channel_id.as_ref().to_hex(), "data": amounts, "tx_id": tx_id,
                 }));
                 self.aggregate("scan_stats", "channel_open_total", 1);
@@ -326,7 +409,7 @@ impl ProjectionBlock {
                 self.event(
                     HistoryTable::DefiOperate,
                     json!({
-                        "kind": 2, "height": self.height, "addr1": main.to_readable(), "addr2": "",
+                        "kind": 2, "height": self.height, "addr1": projector.render(main), "addr2": "",
                         "tarid": channel.channel_id.as_ref().to_hex(), "data": "", "tx_id": tx_id,
                     }),
                 );
@@ -351,21 +434,21 @@ impl ProjectionBlock {
                 .map_err(decode_error)?
                 .to_addr();
                 self.event(HistoryTable::ContractDeploy, json!({
-                    "address":address.to_readable(), "height": self.height, "deployer":main.to_readable(),
+                    "address":address.to_readable(), "height": self.height, "deployer":projector.render(main),
                     "nonce":contract.nonce.uint(), "code_size":contract.contract.size(),
                     "protocol_cost":contract.protocol_cost.to_fin_string(), "deploy_tx_id": format!("0x{tx_id}"),
                 }));
             }
             MainnetAction::ContractUpdate(contract) => {
                 self.event(HistoryTable::ContractUpdate, json!({
-                    "address":contract.address.to_readable(), "height": self.height, "updater":main.to_readable(),
+                    "address":contract.address.to_readable(), "height": self.height, "updater":projector.render(main),
                     "edit_size":contract.edit.size(), "protocol_cost":contract.protocol_cost.to_fin_string(), "tx_id":format!("0x{tx_id}"),
                 }));
             }
             MainnetAction::ContractMainCall(_) => {
                 self.event(
                     HistoryTable::ContractCall,
-                    json!({"address": main.to_readable()}),
+                    json!({"address": projector.render(main)}),
                 );
                 self.aggregate("scan_stats", "maincall_total", 1);
             }
@@ -426,6 +509,30 @@ fn decode_error(error: impl std::fmt::Display) -> SourceError {
 mod range_tests {
     use super::*;
     use engine::EngineConfig;
+
+    #[test]
+    fn bounded_names_and_coinbase_summary_are_independent_of_scan_order() {
+        let mut projector = Projector::default();
+        let genesis = mainnet::Mainnet.genesis().unwrap();
+        let first = projector.block_events(&genesis).unwrap();
+        for i in 0..=255 {
+            let mut raw = [0; 21];
+            raw[20] = i;
+            let address = Address::from(raw);
+            assert_eq!(projector.render(&address), address.to_readable());
+            assert!(projector.names.len() <= 128);
+        }
+        assert_eq!(projector.block_events(&genesis).unwrap(), first);
+        let block = first
+            .events
+            .iter()
+            .find(|e| e.table == HistoryTable::Block)
+            .unwrap();
+        assert_eq!(
+            block.payload["summary"],
+            Summary::default().json(first.height, 0)
+        );
+    }
 
     #[test]
     fn transfer_history_includes_only_top_level_declarations_in_either_branch_order() {
@@ -491,7 +598,7 @@ mod range_tests {
                     .unwrap()
                     .finalize(mainnet::params::address_policy().context())
                     .unwrap();
-            let mut block = BlockBuilder::new(genesis.block().header.clone());
+            let mut block = BlockBuilder::new(genesis.block().header);
             block.set_height(1);
             block
                 .push_transaction(genesis.block().txs[0].clone())
@@ -580,7 +687,7 @@ mod range_tests {
         ];
 
         let genesis = mainnet::Mainnet.genesis().unwrap();
-        let mut block = BlockBuilder::new(genesis.block().header.clone());
+        let mut block = BlockBuilder::new(genesis.block().header);
         block.set_height(1);
         block
             .push_transaction(genesis.block().txs[0].clone())

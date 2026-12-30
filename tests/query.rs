@@ -23,8 +23,7 @@ impl Temp {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("hascan-query-{}-{now}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("hascan-query-{}-{now}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         Self(dir)
     }
@@ -228,7 +227,10 @@ fn fixture() -> Source {
                     json!({"address":CONTRACT,"updater":ADDR,"edit_size":2,"tx_id":TX_ID,"protocol_cost":"1:248"}),
                 ),
                 event(ContractCall, json!({"address":CONTRACT})),
-                event(Block, json!({"summary":{"txs":3,"hac":"0.00000010"}})),
+                event(
+                    Block,
+                    json!({"hash":"ab".repeat(32),"summary":{"txs":3,"hac":"0.00000010"}}),
+                ),
             ],
         ),
     ])
@@ -305,10 +307,9 @@ fn directory_and_exact_cumulative_data_survive_history_retention() {
     let first = q("block/summary", &[("height", "1")]);
     assert_eq!(first.http_status(), 409);
     assert_eq!(first.coverage.unwrap().reason, Some("history_pruned"));
-    assert_eq!(
-        q("block/summary", &[("height", "2")]).data.unwrap()["txs"],
-        3
-    );
+    let summary = q("block/summary", &[("height", "2")]).data.unwrap();
+    assert_eq!(summary["txs"], 3);
+    assert_eq!(summary["block_hash"], "ab".repeat(32));
     assert_eq!(
         q("history/vm_log", &[]).error.unwrap().code,
         "not_projected"

@@ -119,7 +119,10 @@ fn paged_mainnet() {
                 snapshot.put(k, v);
             }
         }
-        x.reconcile(CoreStateRead::wrap(&snapshot)).unwrap();
+        x.reconcile(CoreStateRead::wrap(&snapshot), |_| {
+            panic!("unexpected holder overflow")
+        })
+        .unwrap();
         x.commit().unwrap();
         println!("build including fixture and sync {:?}", start.elapsed());
     } else {
