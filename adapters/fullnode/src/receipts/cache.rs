@@ -54,7 +54,7 @@ impl State {
     fn lookup(&mut self, key: &Key, ttl: Duration) -> Option<Arc<ReceiptBlock>> {
         let entry = self.entries.get_mut(key)?;
         self.order.remove(&(entry.touched, key.clone()));
-        if entry.inserted.elapsed() >= ttl {
+        if !ttl.is_zero() && entry.inserted.elapsed() >= ttl {
             self.bytes -= entry.bytes;
             self.entries.remove(key);
             return None;
@@ -65,17 +65,21 @@ impl State {
     }
 
     fn insert(&mut self, key: Key, block: Arc<ReceiptBlock>, config: ReceiptCacheConfig) {
-        let limit = config.max_memory_mb.saturating_mul(1024 * 1024);
+        let limit = if config.max_memory_mb == 0 {
+            usize::MAX
+        } else {
+            config.max_memory_mb.saturating_mul(1024 * 1024)
+        };
         let bytes = block.bytes() + key.1.len();
         if !config.enable
-            || config.max_blocks == 0
-            || config.ttl_seconds == 0
             || bytes > limit
-            || bytes > config.max_block_kb.saturating_mul(1024)
+            || (config.max_block_kb != 0 && bytes > config.max_block_kb.saturating_mul(1024))
         {
             return;
         }
-        while self.entries.len() >= config.max_blocks || limit - self.bytes < bytes {
+        while (config.max_blocks != 0 && self.entries.len() >= config.max_blocks)
+            || limit - self.bytes < bytes
+        {
             let (_, old) = self.order.pop_first().expect("nonempty LRU");
             self.bytes -= self.entries.remove(&old).expect("LRU entry").bytes;
         }
@@ -162,6 +166,22 @@ mod tests {
             &json!({"events":"x".repeat(bytes)}),
             vec![],
         )))
+    }
+
+    #[test]
+    fn zero_limits_keep_entries_until_explicitly_disabled() {
+        for enable in [false, true] {
+            let cache = Cache::new(ReceiptCacheConfig {
+                enable,
+                max_blocks: 0,
+                max_memory_mb: 0,
+                max_block_kb: 0,
+                ttl_seconds: 0,
+            });
+            let read = || cache.get(1, vec![1; 32], || row(1, 1024)).unwrap();
+            let first = read();
+            assert_eq!(Arc::ptr_eq(&first, &read()), enable);
+        }
     }
 
     #[test]

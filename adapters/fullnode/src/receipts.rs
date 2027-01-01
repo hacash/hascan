@@ -348,7 +348,10 @@ mod tests {
         ];
         let record = BlockReceipts {
             block_hash: block.hash(),
-            features: Features::from_groups([GAS, GAS_FEE, BURN, FEE, CHANNEL, TEX, INSCRIPTION]),
+            features: Features::from_groups([
+                GAS, GAS_FEE, BURN, FEE, CHANNEL, TEX, INSCRIPTION,
+                &[EventKind::new(42, 1, 2).selector()],
+            ]),
             transactions: vec![
                 TxReceipt {
                     gas_used: 0,

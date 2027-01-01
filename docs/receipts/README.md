@@ -4,13 +4,10 @@ Hascan 的全节点适配器从同一稳定链读取区块和回执，复用节�
 
 ## 启用
 
-**Hascan 内置的全节点默认开启全部回执采集。** 省略所有 `[receipt]` 相关分组即可使用全量默认值。独立 Fullnode 沿用原默认值。可参考 [Hascan 配置示例](../../hascan.config.ini.example) 显式列出全部采集项并启用本地查询服务。
-
-已有配置中显式指定的 `false` 继续生效。`[receipt].enable = false` 可整体关闭采集。`[receipt.collect].core` 控制 gas、fee、gas_fee、reward、burn，单项设置优先于 `core`。
+Hascan 和 fullnode 默认不采集任何回执。逐项设置 `true` 即可开启所选类别。[部署模板](../../config/hascan.config.ini) 显式开启全部 15 项和两类历史索引。[全量参考](../../hascan.config.ini.example) 展示缺省行为。
 
 ```ini
 [receipt]
-enable = true
 open_height = 0
 keep_blocks = 0
 
@@ -35,17 +32,13 @@ maincall_return = true
 mint = true
 inscription = true
 
-[hascan]
-enable = true
-
 [hascan.receipt_cache]
-enable = true
 max_memory_mb = 32
 max_blocks = 200
 ttl_seconds = 1800
 max_block_kb = 4096
 
-[hascan_server]
+[hascan.server]
 enable = true
 listen_ip = 127.0.0.1
 listen_port = 18082
@@ -55,9 +48,11 @@ listen_port = 18082
 
 ## 实时读取与缓存
 
+`[hascan.receipt_cache]` 中的容量和过期时间设为 0 时，分别取消对应限制。设置 `disable=true` 可关闭缓存。
+
 - 区块和交易接口共用全节点进程内的稳定链读取器。每次查询都读取本高度的正式回执，核对稳定高度和主链哈希。命中时复用解析结果，未命中时再读取区块、校验交易数并解析事件。无需节点 HTTP 接口。声明扫描暂停或滞后不影响回执查询。
 - 缓存键为高度与完整的规范化回执字节，包含块哈希、采集项、Gas 和全部事件。默认最多缓存 200 块、32 MiB，写入后 1,800 秒过期。可在 `[hascan.receipt_cache]` 中分别设置 `max_blocks` 和 `max_memory_mb`，任一上限不足时先淘汰最近最少使用的条目。
-- 预算按回执字节、持有的响应数据和记录结构估算，不含容器、并发解析和 HTTP 缓冲。超过 4 MiB 的单块仍可查询，不留存。将缓存的 `enable` 设为 `false` 可关闭留存，节点采集设置独立生效。
+- 预算按回执字节、持有的响应数据和记录结构估算，不含容器、并发解析和 HTTP 缓冲。超过 4 MiB 的单块仍可查询，不留存。将缓存的 `disable` 设为 `true` 可关闭留存，节点采集设置独立生效。
 - 同一回执的并发请求共享一次区块加载与事件解析，缺失和失败结果不留存。最多同时处理 16 个回执请求，其中最多 4 个不同的未命中加载。超过容量返回 HTTP 503。声明查询的 SQLite 连接池独立。
 - 无需修改 Fullnode 或在节点维护变更标记。回执被裁剪后，新请求无法读到它，会在访问缓存前返回不可用。事件被删除后，新的回执字节无法命中旧条目。旧条目按缓存策略淘汰。分页游标与块哈希和回执内容绑定，缓存淘汰或进程重启不会改变同一内容的游标。
 - 接口只提供节点仍保留的历史记录。新启用采集仅作用于后续执行。缺少历史回执时可按 [Fullnode 离线重建流程](../../../fullnode/doc/receipts.md)备份并补采，重建可能重新生成已删除日志。
@@ -66,7 +61,7 @@ listen_port = 18082
 
 声明索引和快照格式保持不变，无需重建或重扫。请让 Explorer 连接内置全节点的 Hascan 服务。独立 `hascan-query` 只打开声明数据库，无法提供回执。旧分页链接如提示游标失效，请从第一页重新查询。
 
-旧配置 `[hascan].receipt_rescan_from` 会提示已废弃并忽略。Hascan 不会打开、创建或删除旧 `*.receipts.sqlite3` 及其 WAL、SHM 文件。确认节点历史覆盖且无需旧版本回滚后，可以停用旧进程，单独归档或清理旧回执库及其附属文件。保留主库 `hascan.sqlite3` 和全节点数据目录。
+旧配置 `[hascan].receipt_rescan_from` 已移除，升级前须删除。Hascan 不会打开、创建或删除旧 `*.receipts.sqlite3` 及其 WAL、SHM 文件。确认节点历史覆盖且无需旧版本回滚后，可以停用旧进程，单独归档或清理旧回执库及其附属文件。保留主库 `hascan.sqlite3` 和全节点数据目录。
 
 ## 读取
 

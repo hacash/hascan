@@ -21,21 +21,25 @@ def run(binary, archive, enabled):
             node_port, port = node.getsockname()[1], api.getsockname()[1]
         config = Path(tmp) / "node.ini"
         config.write_text(f"""[database]
-data_dir=./chain
+data_dir={tmp}/chain
 [p2p]
-enable=false
+offline=true
 [display]
-enable=false
+quiet=true
 [server]
 enable=true
 listen_ip=127.0.0.1
 listen_port={node_port}
 [hascan]
-data_dir=./scan
+data_dir={tmp}/scan
 pause=true
+[receipt.collect]
+transfer=true
+gas=true
+reward=true
 [hascan.receipt_cache]
-enable={str(enabled).lower()}
-[hascan_server]
+disable={str(not enabled).lower()}
+[hascan.server]
 enable=true
 listen_port={port}
 """)

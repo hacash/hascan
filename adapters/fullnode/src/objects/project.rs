@@ -7,6 +7,32 @@ use mainnet::{
     receipt::{self as m, MainnetEvent as M},
 };
 
+fn coverage(features: &r::Features) -> (bool, bool) {
+    let has = |group: &[r::Selector]| group.iter().all(|&s| features.contains(s));
+    let common = has(r::TRANSFER) && has(r::TEX) && has(r::BURN);
+    (
+        common && has(m::INSCRIPTION) && has(m::DIAMOND_MINT),
+        common && has(m::ASSET_CREATE),
+    )
+}
+
+impl ObjectConfig {
+    pub fn validate_receipts(&self, features: &r::Features) -> sys::Rerr {
+        let (diamond, asset) = coverage(features);
+        if self.diamond.enabled && !diamond {
+            return Err(errf!(
+                "[hascan.diamond_history] requires [receipt.collect] transfer, tex, burn and [receipt.collect.hacd] mint, inscription"
+            ));
+        }
+        if self.asset.enabled && !asset {
+            return Err(errf!(
+                "[hascan.asset_history] requires [receipt.collect] transfer, tex, burn, asset_create"
+            ));
+        }
+        Ok(())
+    }
+}
+
 enum Target {
     Diamonds(Box<[DiamondName]>),
     Asset(u64),
@@ -22,13 +48,8 @@ impl Index {
         load: impl FnOnce() -> Ret<BlockRef>,
     ) -> sys::Rerr {
         use Kind::*;
-        let has = |group: &[r::Selector]| group.iter().all(|&s| record.features.contains(s));
-        let common = has(r::TRANSFER) && has(r::TEX) && has(r::BURN);
-        let mut dia_ok = common && has(m::INSCRIPTION) && has(m::DIAMOND_MINT);
-        let mut asset_ok = common && has(m::ASSET_CREATE);
-        let retain = |l: Limits, cut: u64| {
-            l.enabled && l.max_events > 0 && l.max_bytes > 0 && h > cut.max(l.prune_through)
-        };
+        let (mut dia_ok, mut asset_ok) = coverage(&record.features);
+        let retain = |l: Limits, cut: u64| l.enabled && h > cut.max(l.prune_through);
         let dia = retain(self.diamonds.limits, self.diamonds.pruned);
         let asset_rows = retain(self.assets.limits, self.assets.pruned);
         let asset = asset_rows || (self.assets.limits.enabled && self.max_pairs > 0);

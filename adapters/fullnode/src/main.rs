@@ -15,7 +15,6 @@ use sys::{Ret, ini::Ini};
 
 struct Settings {
     memory: bool,
-    enabled: bool,
     data_dir: PathBuf,
     synchronous: String,
     batch: usize,
@@ -33,7 +32,7 @@ struct Settings {
 fn history_limits(ini: &mut Ini<'_>, name: &'static str, defaults: Limits) -> Ret<Limits> {
     let mut section = ini.take(name);
     let limits = Limits {
-        enabled: section.flag("enable", defaults.enabled)?,
+        enabled: section.flag("enable")?,
         keep_blocks: section.value("keep_blocks", 0u64)?,
         prune_through: section.value("prune_through", 0u64)?,
         max_events: section.value("max_events", defaults.max_events)?,
@@ -43,10 +42,10 @@ fn history_limits(ini: &mut Ini<'_>, name: &'static str, defaults: Limits) -> Re
     Ok(limits)
 }
 
-fn parse(ini: &mut Ini<'_>, memory: bool) -> Ret<Settings> {
+fn parse(ini: &mut Ini<'_>, memory: bool, features: &engine::receipts::Features) -> Ret<Settings> {
     let mut section = ini.take("hascan");
-    let enabled = section.flag("enable", true)?;
-    let data_dir = PathBuf::from(section.take("data_dir").unwrap_or("./hacash_scan_data"));
+    let data_dir =
+        sys::ini::executable_path(section.take("data_dir").unwrap_or("./hacash_scan_data"))?;
     if data_dir.as_os_str().is_empty() {
         return Err(section.invalid("data_dir"));
     }
@@ -57,25 +56,21 @@ fn parse(ini: &mut Ini<'_>, memory: bool) -> Ret<Settings> {
     if !matches!(synchronous.as_str(), "OFF" | "NORMAL" | "FULL" | "EXTRA") {
         return Err(section.invalid("synchronous"));
     }
-    let catchup = section.flag("catchup", true)?;
-    let sparse = section.flag("catchup_sparse_snapshots", true)?;
+    let catchup = !section.flag("disable_catchup")?;
+    let sparse = !section.flag("catchup_exact_snapshots")?;
     let batch = section.value("scan_batch_blocks", 200usize)?;
     if !(1..=1000).contains(&batch) {
         return Err(section.invalid("scan_batch_blocks"));
     }
     let stop_at = section.value("stop_at_height", 0u64)?;
-    // Accept the obsolete key for existing deployments. There is no data to rescan.
-    if section.take("receipt_rescan_from").is_some() {
-        eprintln!("warning: [hascan].receipt_rescan_from is obsolete and ignored");
-    }
     let snapshots = SnapshotSettings {
-        pause: section.flag("pause", false)?,
+        pause: section.flag("pause")?,
         interval: section.value("snapshot_interval", SnapshotSettings::default().interval)?,
         restore: section.value("restore_snapshot", 0u64)?,
     };
-    if snapshots.restore != 0 && (!enabled || !snapshots.pause || memory) {
+    if snapshots.restore != 0 && (!snapshots.pause || memory) {
         return Err(sys::errf!(
-            "[hascan].restore_snapshot requires enable=true, pause=true and file storage"
+            "[hascan].restore_snapshot requires pause=true and file storage"
         ));
     }
     section.finish()?;
@@ -83,7 +78,7 @@ fn parse(ini: &mut Ini<'_>, memory: bool) -> Ret<Settings> {
     let mut section = ini.take("hascan.receipt_cache");
     let defaults = ReceiptCacheConfig::default();
     let receipt_cache = ReceiptCacheConfig {
-        enable: section.flag("enable", defaults.enable)?,
+        enable: !section.flag("disable")?,
         max_memory_mb: section.value("max_memory_mb", defaults.max_memory_mb)?,
         max_blocks: section.value("max_blocks", defaults.max_blocks)?,
         ttl_seconds: section.value("ttl_seconds", defaults.ttl_seconds)?,
@@ -93,7 +88,7 @@ fn parse(ini: &mut Ini<'_>, memory: bool) -> Ret<Settings> {
     let mut section = ini.take("hascan.object_cache");
     let c = CacheConfig::default();
     let object_cache = CacheConfig {
-        enable: section.flag("enable", c.enable)?,
+        enable: !section.flag("disable")?,
         max_disk_bytes: section.value("max_disk_bytes", c.max_disk_bytes)?,
         max_cache_bytes: section.value("max_cache_bytes", c.max_cache_bytes)?,
         max_pending_bytes: section.value("max_pending_bytes", c.max_pending_bytes)?,
@@ -112,22 +107,23 @@ fn parse(ini: &mut Ini<'_>, memory: bool) -> Ret<Settings> {
         diamond: history_limits(ini, "hascan.diamond_history", Limits::diamond())?,
         asset: history_limits(ini, "hascan.asset_history", Limits::asset())?,
     };
-    let mut section = ini.take("hascan_server");
-    let server = section.flag("enable", false)?;
+    objects.validate_receipts(features)?;
+    let mut section = ini.take("hascan.server");
+    let server = section.flag("enable")?;
     let ip: IpAddr = section.value("listen_ip", IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))?;
     if !ip.is_loopback() {
         return Err(section.invalid("listen_ip"));
     }
     let port = section.value("listen_port", 18082u16)?;
+    if port == 0 {
+        return Err(section.invalid("listen_port"));
+    }
     section.finish()?;
-    if server && (!enabled || memory) {
-        return Err(sys::errf!(
-            "[hascan_server].enable requires [hascan].enable=true and file storage"
-        ));
+    if server && memory {
+        return Err(sys::errf!("[hascan.server].enable requires file storage"));
     }
     Ok(Settings {
         memory,
-        enabled,
         data_dir,
         synchronous,
         batch,
@@ -145,13 +141,12 @@ fn parse(ini: &mut Ini<'_>, memory: bool) -> Ret<Settings> {
 
 fn print(settings: &Settings) {
     println!(
-        "\n[hascan]\nenable = {}\ndata_dir = \"{}\"\nsynchronous = {}\nscan_batch_blocks = {}\ncatchup = {}\ncatchup_sparse_snapshots = {}\nstop_at_height = {}\npause = {}\nsnapshot_interval = {}\nrestore_snapshot = {}",
-        settings.enabled,
+        "\n[hascan]\ndata_dir = \"{}\"\nsynchronous = {}\nscan_batch_blocks = {}\ndisable_catchup = {}\ncatchup_exact_snapshots = {}\nstop_at_height = {}\npause = {}\nsnapshot_interval = {}\nrestore_snapshot = {}",
         settings.data_dir.display(),
         settings.synchronous,
         settings.batch,
-        settings.catchup,
-        settings.sparse,
+        !settings.catchup,
+        !settings.sparse,
         settings.stop_at,
         settings.snapshots.pause,
         settings.snapshots.interval,
@@ -172,8 +167,8 @@ fn print(settings: &Settings) {
     );
     let c = settings.object_cache;
     println!(
-        "\n[hascan.object_cache]\nenable = {}\nmax_disk_bytes = {}\nmax_cache_bytes = {}\nmax_pending_bytes = {}\ncheckpoint_interval = {}\ncompression_level = {}",
-        c.enable,
+        "\n[hascan.object_cache]\ndisable = {}\nmax_disk_bytes = {}\nmax_cache_bytes = {}\nmax_pending_bytes = {}\ncheckpoint_interval = {}\ncompression_level = {}",
+        !c.enable,
         c.max_disk_bytes,
         c.max_cache_bytes,
         c.max_pending_bytes,
@@ -182,11 +177,11 @@ fn print(settings: &Settings) {
     );
     let cache = settings.receipt_cache;
     println!(
-        "\n[hascan.receipt_cache]\nenable = {}\nmax_memory_mb = {}\nmax_blocks = {}\nttl_seconds = {}\nmax_block_kb = {}",
-        cache.enable, cache.max_memory_mb, cache.max_blocks, cache.ttl_seconds, cache.max_block_kb
+        "\n[hascan.receipt_cache]\ndisable = {}\nmax_memory_mb = {}\nmax_blocks = {}\nttl_seconds = {}\nmax_block_kb = {}",
+        !cache.enable, cache.max_memory_mb, cache.max_blocks, cache.ttl_seconds, cache.max_block_kb
     );
     println!(
-        "\n[hascan_server]\nenable = {}\nlisten_ip = {}\nlisten_port = {}",
+        "\n[hascan.server]\nenable = {}\nlisten_ip = {}\nlisten_port = {}",
         settings.server,
         settings.address.ip(),
         settings.address.port()
@@ -201,7 +196,7 @@ fn assemble(mut host: fullnode::FullnodeConfig, settings: Settings) -> Ret<fulln
     } else {
         ObjectHistory::persistent(settings.objects, &settings.data_dir, settings.object_cache)?
     };
-    if settings.enabled {
+    {
         let history = objects.clone();
         let index_path = path.clone();
         host = host.with_indexer(move || {
@@ -312,11 +307,10 @@ fn main() -> ExitCode {
     } else {
         fullnode::Backend::LevelDb
     };
-    fullnode::launch_with_receipt_defaults(
+    fullnode::launch(
         "hascan",
         "hascan.config.ini",
         default_backend,
-        fullnode::ReceiptDefaults::All,
         parse,
         print,
         assemble,

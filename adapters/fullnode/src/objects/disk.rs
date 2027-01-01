@@ -43,7 +43,17 @@ impl Default for CacheConfig {
     }
 }
 impl CacheConfig {
-    pub fn validate(self) -> Ret<Self> {
+    pub fn validate(mut self) -> Ret<Self> {
+        // No user cap still respects the cache format and staging limits.
+        if self.max_disk_bytes == 0 {
+            self.max_disk_bytes = 1 << 30;
+        }
+        if self.max_cache_bytes == 0 {
+            self.max_cache_bytes = 64 << 20;
+        }
+        if self.max_pending_bytes == 0 {
+            self.max_pending_bytes = 524288.min(self.max_disk_bytes / 4);
+        }
         if !(1 << 20..=1 << 30).contains(&self.max_disk_bytes)
             || self.max_cache_bytes > 64 << 20
             || !(16384..=524288).contains(&self.max_pending_bytes)
@@ -98,7 +108,7 @@ impl ObjectHistory {
             });
             // Bound both B-trees (including dirty entries) and their checkpoint
             // representation independently of a legacy, very large max_pairs.
-            x.max_pairs = c.max_pairs.min(4096).min(cfg.max_disk_bytes / 1024);
+            x.max_pairs = x.config.max_pairs.min(4096).min(cfg.max_disk_bytes / 1024);
         }
         Ok(service)
     }

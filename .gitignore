@@ -39,3 +39,5 @@ hascan_mainnet_data/
 
 *.md
 !README.md
+
+!config/hascan.config.ini

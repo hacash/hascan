@@ -1,109 +1,152 @@
-# Hascan mainnet full node. Relative paths resolve from the working directory.
-# Keep this node's database separate from the upstream node on port 3337.
+# Hascan reference. Use hascan.config.ini for the local Explorer deployment.
+# All relative paths resolve beside the executable.
+# Keep this database separate from the upstream fullnode.
+# Use true or false for flags. Duplicate or unknown keys and sections are errors.
 [database]
 data_dir = ./hascan_mainnet_data
-backend = auto
 small_machine = false
+# Asynchronous redb writes since the last durable commit may be lost on a crash.
 sync = false
+# auto reuses the existing database. New directories use the executable default.
+# See hascan --version for available backends.
+backend = auto
 
-# Dial the local upstream only. Accept incoming P2P connections on loopback.
 [p2p]
-enable = true
-listen_ip = 127.0.0.1
-listen_port = 3338
-boot_nodes = 127.0.0.1:3337
-node_name = hascan
-find_nodes = false
-use_stable_nodes = false
-accept_nodes = true
-backbone_peers = 4
-offshoot_peers = 200
+# Disable all P2P networking.
+offline = false
+# Disable incoming connections while retaining outbound connections.
+outbound_only = false
+# Ports must be 1 to 65535. Use outbound_only for outbound connections only.
+listen_ip = 0.0.0.0
+listen_port = 3337
+# Effective window is min(sync_window, max(2, block_queue_cap)).
 block_queue_cap = 8
+# Window 1–8. Block counts must be positive. Legacy sessions cap batches at 10000 blocks.
+# Mainnet payload must fit one maximum-size legal block. Smaller values would prevent syncing some blocks.
 sync_window = 3
 sync_max_blocks = 10000
 sync_max_bytes = 20971520
+# Independent response limits. Byte budgets only count raw block data.
 serve_max_blocks = 10000
 serve_max_bytes = 20971520
+# Mainnet bootstrap peers. To clear the list, replace this line with boot_nodes = "".
+boot_nodes = 182.92.163.225:3337,3.145.123.7:3337,54.219.80.127:3337
+node_name =
+# Discovery off also clears the built-in boot list unless boot_nodes is supplied.
+disable_discovery = false
+# Cached peers reconnect independently of discovery unless ignored.
+ignore_stable_nodes = false
+backbone_peers = 4
+offshoot_peers = 200
 
-[chain]
-height_max = 0
-unstable_block = 4
-fast_sync = false
-side_tree_capacity = 256
-supply_audit = false
+
+[server]
+# The minimal deployment file explicitly enables the loopback API.
+enable = false
+listen_ip = 127.0.0.1
+listen_port = 8081
+# Upper bound in bytes for a cross-block response. Requests may lower it with size.
+max_size = 10485760
+# Mounts diagnostic routes (/contract/storage, /p2sh/scriptmh). Keep false on
+# public endpoints.
+debug_routes = false
+# Amounts default to native fin. Other unit values are for display and may lose
+# precision when converted by clients. Action JSON always uses fin.
 
 [txpool]
+# Normal and HACD capacities, in that order. 0 means unlimited.
 maxs = 10, 10
 min_fee_purity = 6024000000
+
+[chain]
+# Scan the restored canonical head once before P2P starts and print the exact HAC
+# balance check. This can delay startup. A mismatch is reported without stopping the node.
+supply_audit = false
+# 0 disables the limit. Startup refuses a limit below the stored tip.
+# --rewind-to HEIGHT only rewinds the node. Rebuild affected scanner indexes separately.
+height_max = 0
+# Trust peer-provided historical hashes in fast synchronization (requires unstable_block >= 1).
+# Historical consensus checks may be skipped.
+fast_sync = false
+# Depth of recent blocks below the tip treated as not yet final. Fork probes
+# and stability replies (unstable:true) use this window.
+unstable_block = 4
+# Maximum number of live side chunks above the stable root.
+side_tree_capacity = 256
+# Collect recent block summaries for /block/recent.
+recent_blocks = false
+# Sample transaction fee rates for /fee. Otherwise use the pool minimum.
+average_fee_purity = false
+# Maintain the address-to-HACD name index for /balance?include=diamonds.
+# Fixed when initializing state. Existing indexed databases require true.
+diamond_form = false
 
 [runtime]
 worker_threads = 4
 max_blocking_threads = 8
 
+[vm]
+# Secret the contract log deletion route requires. Omit or leave blank to
+# disable log deletion.
+# log_delete_auth_hash =
+
 [display]
-enable = false
-recent_blocks = true
-average_fee_purity = true
+# Suppress block and lifecycle output without changing chain sampling.
+quiet = false
 show_miner_name = false
 
-# Fullnode HTTP API used by Explorer.
-[server]
-enable = true
-listen_ip = 127.0.0.1
-listen_port = 8082
-max_size = 10485760
-debug_routes = false
-
-# Hascan collects all receipt categories by default, even if these sections
-# are omitted. Explicit settings take precedence. Zero keeps all heights.
 [receipt]
-enable = true
+# First collection height and retention window. Zero keeps all collected blocks.
 open_height = 0
 keep_blocks = 0
 
 [receipt.collect]
-gas = true
-fee = true
-gas_fee = true
-reward = true
-burn = true
-ast = true
-transfer = true
-tex = true
-channel = true
-asset_create = true
-log = true
+# Select categories individually. No selection disables receipt storage.
+# Changes apply to future execution only.
+gas = false
+fee = false
+gas_fee = false
+reward = false
+burn = false
+ast = false
+transfer = false
+tex = false
+channel = false
+asset_create = false
+# Generic application logs use a separate selector.
+log = false
 
 [receipt.collect.hvm]
-log = true
-maincall_return = true
+log = false
+maincall_return = false
 
 [receipt.collect.hacd]
-mint = true
-inscription = true
+mint = false
+inscription = false
 
 [hascan]
-enable = true
 data_dir = ./hacash_scan_data
 synchronous = NORMAL
 # A hard ceiling per SQLite transaction. Item, byte and time limits can split it earlier.
 scan_batch_blocks = 200
-# Merge bulk notifications and defer expensive publications until quiet or drain.
-catchup = true
-# Keep three newly managed automatic ZIPs. Set false for exact interval archives.
+# By default merge bulk notifications and defer expensive publications until quiet or drain.
+disable_catchup = false
+# Keep three newly managed automatic ZIPs. Set true for exact interval archives.
 # Manual snapshots and legacy files are excluded from rotation.
-catchup_sparse_snapshots = true
+catchup_exact_snapshots = false
 stop_at_height = 0
 pause = false
 snapshot_interval = 10000
 restore_snapshot = 0
 
 # Bounded compressed history under data_dir/objects-v3.
-# Set enable=false here to use the original volatile object histories.
+# Set disable=true here to use the original volatile object histories.
 # The long-scan interval remains an upper bound. Catch-up also checkpoints
 # at 4096 blocks or 30 seconds and flushes the tail on idle or graceful drain.
+# Zero removes the user cap. Hard limits are 1 GiB disk, 64 MiB cache and
+# 512 KiB pending (also limited to a quarter of the disk budget).
 [hascan.object_cache]
-enable = true
+disable = false
 max_disk_bytes = 16777216
 max_cache_bytes = 2097152
 max_pending_bytes = 524288
@@ -112,33 +155,37 @@ compression_level = 9
 
 # Stable projections. Limits intersect.
 # keep_blocks=0 retains all available heights subject to event and byte limits.
-# prune_through is inclusive. max_events=0 or max_bytes=0 keeps no history.
+# prune_through is inclusive. Zero removes each event or byte limit independently.
+# Requires transfer, tex, burn, hacd.mint and hacd.inscription.
 [hascan.diamond_history]
-enable = true
+enable = false
 keep_blocks = 0
 prune_through = 0
 max_events = 400000
 max_bytes = 67108864
 
+# Requires transfer, tex, burn and asset_create.
 [hascan.asset_history]
-enable = true
+enable = false
 keep_blocks = 0
 prune_through = 0
 max_events = 50000
 max_bytes = 8388608
 
+# Zero removes the user cap. Persistent storage still enforces its own bounds.
 [hascan.holders]
 max_pairs = 100000
 
+# Zero removes each capacity or TTL limit. Use disable=true to turn off caching.
 [hascan.receipt_cache]
-enable = true
+disable = false
 max_memory_mb = 32
 max_blocks = 200
 ttl_seconds = 1800
 max_block_kb = 4096
 
 # Hascan index and live receipt API used by Explorer.
-[hascan_server]
-enable = true
+[hascan.server]
+enable = false
 listen_ip = 127.0.0.1
 listen_port = 18082

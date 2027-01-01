@@ -40,7 +40,7 @@ fn paged_mainnet() {
     }
     memory("before");
     let start = Instant::now();
-    let mut svc = ObjectHistory::persistent(Default::default(), &path, cfg).unwrap();
+    let mut svc = ObjectHistory::persistent(super::both_histories(), &path, cfg).unwrap();
     let mut x = svc.0.write().unwrap();
     let tip = 812542;
     let hex = "000000000035ece21a150b3389e0401f2af4439cfb0df3372df72f87de7a5a45";
@@ -89,7 +89,7 @@ fn paged_mainnet() {
                 drop(x);
                 drop(svc);
                 let t = Instant::now();
-                svc = ObjectHistory::persistent(Default::default(), &path, cfg).unwrap();
+                svc = ObjectHistory::persistent(super::both_histories(), &path, cfg).unwrap();
                 x = svc.0.write().unwrap();
                 x.restore([0; 32], tip, |saved| {
                     assert_eq!(saved, h);

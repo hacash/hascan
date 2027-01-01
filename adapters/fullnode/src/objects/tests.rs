@@ -27,7 +27,7 @@ fn objects_mainnet() {
     let mut records = open("strict.receipts");
     let policy = mainnet::params::address_policy();
     let start = std::time::Instant::now();
-    let service = ObjectHistory::new(Default::default());
+    let service = ObjectHistory::new(super::both_histories());
     let mut index = service.0.write().unwrap();
     let mut loaded = 0;
     for h in 1..=812542 {
@@ -187,6 +187,7 @@ fn intersect_limits_evict_whole_heights_and_shared_references() {
         max_events: 2,
         keep_blocks: 3,
         prune_through: 1,
+        enabled: true,
         ..Limits::asset()
     });
     h.base = u32::MAX;
@@ -214,7 +215,7 @@ fn intersect_limits_evict_whole_heights_and_shared_references() {
 
 #[test]
 fn paging_pruning_gaps_and_unverified_supply() {
-    let service = ObjectHistory::new(Default::default());
+    let service = ObjectHistory::new(super::both_histories());
     let name = DiamondName::from_readable("XXITVK").unwrap();
     let mut x = service.0.write().unwrap();
     x.height = 6;
@@ -376,7 +377,7 @@ fn named_delivery_and_inscriptions_are_indexed_in_execution_order() {
         transactions: vec![tx(vec![]), tx(events)],
         block_events: vec![],
     };
-    let service = ObjectHistory::new(Default::default());
+    let service = ObjectHistory::new(super::both_histories());
     let mut x = service.0.write().unwrap();
     x.apply(1, &record, || Ok(block)).unwrap();
     x.height = 1;
@@ -447,7 +448,7 @@ fn view(svc: &ObjectHistory, diamond: bool) -> serde_json::Value {
 #[test]
 fn paged_matches_live_after_restart_append_manual_and_automatic_pruning() {
     let dir = tempfile::tempdir().unwrap();
-    let mut config = ObjectConfig::default();
+    let mut config = super::both_histories();
     config.asset.keep_blocks = 811;
     config.diamond.max_events = 1501;
     let memory = ObjectHistory::new(config);
@@ -488,7 +489,7 @@ fn paged_matches_live_after_restart_append_manual_and_automatic_pruning() {
 #[test]
 fn damaged_pages_interrupted_write_anchor_and_lock() {
     let dir = tempfile::tempdir().unwrap();
-    let cfg = ObjectConfig::default();
+    let cfg = super::both_histories();
     let open = || open_cache(&dir, cfg, cache());
     let svc = open();
     add_rows(&svc, 300);
@@ -535,7 +536,7 @@ fn damaged_pages_interrupted_write_anchor_and_lock() {
 #[test]
 fn disk_pressure_expels_whole_segments_and_preserves_pending_balances() {
     let dir = tempfile::tempdir().unwrap();
-    let cfg = ObjectConfig::default();
+    let cfg = super::both_histories();
     let open = || open_cache(&dir, cfg, cache());
     let svc = open();
     add_rows(&svc, 15001);
@@ -562,7 +563,7 @@ fn disk_pressure_expels_whole_segments_and_preserves_pending_balances() {
 #[test]
 fn stricter_limits_reuse_anchor_and_cut_exact_page_boundaries() {
     let dir = tempfile::tempdir().unwrap();
-    let mut cfg = ObjectConfig::default();
+    let mut cfg = super::both_histories();
     let opts = CacheConfig {
         max_pending_bytes: 256 << 10,
         ..cache()
@@ -582,7 +583,7 @@ fn stricter_limits_reuse_anchor_and_cut_exact_page_boundaries() {
     drop(svc);
     // Restoring more history than the stored policy requires backfill.
     assert_eq!(
-        open_cache(&dir, Default::default(), opts)
+        open_cache(&dir, super::both_histories(), opts)
             .0
             .read()
             .unwrap()
@@ -619,11 +620,17 @@ fn excluded_asset_rows_never_prune_diamonds() {
         (100, 10, 0),
     ] {
         let dir = tempfile::tempdir().unwrap();
-        let mut cfg = ObjectConfig::default();
+        let mut cfg = super::both_histories();
         cfg.asset.max_events = max_events;
+        cfg.asset.max_bytes = 0;
         cfg.asset.prune_through = through;
         cfg.max_pairs = holders;
-        let svc = open_cache(&dir, cfg, cache());
+        let mut opts = cache();
+        // With no event limit both projections are retained, so budget for both.
+        if max_events == 0 {
+            opts.max_pending_bytes = 65536;
+        }
+        let svc = open_cache(&dir, cfg, opts);
         let mut x = svc.0.write().unwrap();
         x.height = 1;
         if through == 0 && max_events == 100 {
@@ -679,8 +686,8 @@ fn excluded_asset_rows_never_prune_diamonds() {
         x.maintain().unwrap();
         assert_eq!(x.diamonds.pruned, 0);
         assert_eq!(x.diamonds.rows.len(), 81);
-        assert!(x.assets.rows.is_empty());
-        assert_eq!(x.pairs, if holders > 0 { 2 } else { 0 });
+        assert_eq!(x.assets.rows.len(), if max_events == 0 { 50 } else { 0 });
+        assert_eq!(x.pairs, 2);
         assert!(x.diamonds.bytes <= cache().max_pending_bytes);
     }
 }
@@ -697,7 +704,7 @@ fn holder_recovery_is_batch_independent_and_isolates_real_limits() {
     };
     let cfg = ObjectConfig {
         max_pairs: 2,
-        ..Default::default()
+        ..super::both_histories()
     };
     let serial = Fold64::from(1025).unwrap();
     let n = Fold64::from(100).unwrap();
@@ -760,7 +767,7 @@ fn holder_recovery_is_batch_independent_and_isolates_real_limits() {
 fn receipt_revision_invalidates_only_incompatible_checkpoints() {
     let dir = tempfile::tempdir().unwrap();
     let open = |revision| {
-        let svc = ObjectHistory::persistent(Default::default(), dir.path(), cache()).unwrap();
+        let svc = ObjectHistory::persistent(super::both_histories(), dir.path(), cache()).unwrap();
         let mut x = svc.0.write().unwrap();
         x.bind_revision([revision; 16]).unwrap();
         x.restore([7; 32], 999, |h| Ok([h as u8; 32])).unwrap();
@@ -788,7 +795,7 @@ fn receipt_revision_invalidates_only_incompatible_checkpoints() {
 #[test]
 fn active_address_ceiling_is_independent_of_candidate_limit() {
     let dir = tempfile::tempdir().unwrap();
-    let svc = open_cache(&dir, ObjectConfig::default(), CacheConfig::default());
+    let svc = open_cache(&dir, super::both_histories(), CacheConfig::default());
     for end in [4096, 4097] {
         let mut x = svc.0.write().unwrap();
         for h in x.height + 1..=end {
@@ -820,7 +827,7 @@ fn active_address_ceiling_is_independent_of_candidate_limit() {
 #[test]
 fn catchup_checkpoint_bounds_survive_interrupted_tail() {
     let dir = tempfile::tempdir().unwrap();
-    let svc = open_cache(&dir, Default::default(), cache());
+    let svc = open_cache(&dir, super::both_histories(), cache());
     add_rows(&svc, 20);
     let saved = view(&svc, true);
     {
@@ -832,7 +839,7 @@ fn catchup_checkpoint_bounds_survive_interrupted_tail() {
         assert!(x.catchup_due());
     }
     drop(svc);
-    let restart = open_cache(&dir, Default::default(), cache());
+    let restart = open_cache(&dir, super::both_histories(), cache());
     assert_eq!(view(&restart, true), saved);
     assert_eq!(restart.0.read().unwrap().height, 20);
 }

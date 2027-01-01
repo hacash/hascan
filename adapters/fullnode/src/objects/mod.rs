@@ -31,7 +31,7 @@ pub struct Limits {
 impl Limits {
     pub fn diamond() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             keep_blocks: 0,
             prune_through: 0,
             max_events: 400_000,
@@ -52,6 +52,14 @@ pub struct ObjectConfig {
     pub asset: Limits,
     pub max_pairs: usize,
 }
+#[cfg(test)]
+fn both_histories() -> ObjectConfig {
+    let mut config = ObjectConfig::default();
+    config.diamond.enabled = true;
+    config.asset.enabled = true;
+    config
+}
+
 impl Default for ObjectConfig {
     fn default() -> Self {
         Self {
@@ -398,7 +406,19 @@ impl Index {
 #[derive(Clone)]
 pub struct ObjectHistory(Arc<RwLock<Index>>);
 impl Index {
-    fn empty(c: ObjectConfig) -> Self {
+    fn empty(mut c: ObjectConfig) -> Self {
+        // Normalize before pruning, staging and checkpoint policy comparisons.
+        for limits in [&mut c.asset, &mut c.diamond] {
+            if limits.max_events == 0 {
+                limits.max_events = usize::MAX;
+            }
+            if limits.max_bytes == 0 {
+                limits.max_bytes = usize::MAX;
+            }
+        }
+        if c.max_pairs == 0 {
+            c.max_pairs = usize::MAX;
+        }
         Self {
             config: c,
             disk: None,
@@ -462,7 +482,7 @@ impl ObjectHistory {
         // still supply candidates for the independent balance snapshot.
         let node_cut = blocks.receipt_pruned_through().max(floor).min(height);
         let cut = |l: Limits| {
-            if !l.enabled || l.max_events == 0 || l.max_bytes == 0 {
+            if !l.enabled {
                 height
             } else {
                 node_cut

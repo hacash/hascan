@@ -49,13 +49,13 @@ def check_receipt_defaults(binary, tmp, printed):
 
     defaults = receipts(printed)
     assert defaults["hascan.receipt_cache"] == {
-        "enable": "true", "max_memory_mb": "32", "max_blocks": "200",
+        "disable": "false", "max_memory_mb": "32", "max_blocks": "200",
         "ttl_seconds": "1800", "max_block_kb": "4096",
     }
-    assert defaults["receipt"] == {"enable": "true", "open_height": "0", "keep_blocks": "0"}
+    assert defaults["receipt"] == {"open_height": "0", "keep_blocks": "0"}
     for name, entries in defaults.items():
         if name.startswith("receipt.collect"):
-            assert set(entries.values()) == {"true"}, (name, entries)
+            assert set(entries.values()) == {"false"}, (name, entries)
 
     example = Path(__file__).resolve().parents[3] / "hascan.config.ini.example"
     assert receipts(example.read_text()) == defaults
@@ -65,11 +65,9 @@ def check_receipt_defaults(binary, tmp, printed):
 [database]
 data_dir=./chain
 [receipt]
-enable=false
 open_height=7
 keep_blocks=9
 [receipt.collect]
-core=false
 fee=true
 log=false
 [receipt.collect.hacd]
@@ -84,13 +82,16 @@ max_blocks=350
     assert effective["hascan.receipt_cache"] == {
         **defaults["hascan.receipt_cache"], "max_memory_mb": "48", "max_blocks": "350",
     }
-    assert effective["receipt"] == {"enable": "false", "open_height": "7", "keep_blocks": "9"}
+    assert effective["receipt"] == {"open_height": "7", "keep_blocks": "9"}
     flags = effective["receipt.collect"]
-    assert {key for key, value in flags.items() if value == "false"} == {
-        "gas", "gas_fee", "reward", "burn", "log",
-    }
-    assert flags["fee"] == effective["receipt.collect.hvm"]["log"] == "true"
-    assert effective["receipt.collect.hacd"] == {"mint": "false", "inscription": "true"}
+    assert {key for key, value in flags.items() if value == "true"} == {"fee"}
+    assert set(effective["receipt.collect.hvm"].values()) == {"false"}
+    assert set(effective["receipt.collect.hacd"].values()) == {"false"}
+    for kind in ("asset", "diamond"):
+        custom.write_text(f"[hascan.{kind}_history]\nenable=true\n")
+        result = subprocess.run([binary, "--memory", "--config", custom, "--check-config"],
+                                capture_output=True, text=True)
+        assert result.returncode and "requires [receipt.collect]" in result.stderr
 
 
 def check(binary):
@@ -103,29 +104,32 @@ def check(binary):
         config = Path(tmp) / "hascan.ini"
         config.write_text(f"""
 [database]
-data_dir=./chain
+data_dir={tmp}/chain
 [p2p]
-enable=false
+offline=true
 [display]
-enable=false
+quiet=true
 [server]
 enable=true
 listen_ip=127.0.0.1
 listen_port={node_port}
 [hascan]
-enable=true
-data_dir=./scan
-[hascan_server]
+data_dir={tmp}/scan
+[hascan.server]
 enable=true
 listen_port={api_port}
 """)
-        defaults = config.read_text()
         command = [binary, "--config", config]
         printed = subprocess.check_output([*command, "--print-config"], cwd=tmp, text=True)
         check_receipt_defaults(binary, tmp, printed)
+        deployment = Path(__file__).resolve().parents[3] / "config/hascan.config.ini"
+        selected = deployment.read_text().split("[receipt.collect]", 1)[1].split("[hascan]", 1)[0]
+        defaults = config.read_text() + "\n[receipt.collect]" + selected
+        defaults += "\n[hascan.diamond_history]\nenable=true\n[hascan.asset_history]\nenable=true\n"
+        config.write_text(defaults)
         assert "[hascan.object_cache]" in printed
         assert "receipt_rescan_from" not in printed
-        assert "[server]" in printed and "[hascan_server]" in printed
+        assert "[server]" in printed and "[hascan.server]" in printed
         assert "[miner]" not in printed and "[diamond_miner]" not in printed
         bad_config = Path(tmp) / "mining.ini"
         bad_config.write_text(config.read_text() + "\n[miner]\nenable=true\n")
@@ -217,12 +221,8 @@ listen_port={api_port}
         assert f"restored object checkpoint height={stable}".encode() in logs, logs
         # Restart at an existing SQLite checkpoint. The in-memory prune
         # request expires, while INI cuts and independent windows are applied.
-        config.write_text(defaults + """
-[hascan.asset_history]
-prune_through=2
-[hascan.diamond_history]
-keep_blocks=1
-""")
+        config.write_text(defaults.replace("[hascan.asset_history]", "[hascan.asset_history]\nprune_through=2")
+                          .replace("[hascan.diamond_history]", "[hascan.diamond_history]\nkeep_blocks=1"))
         process = subprocess.Popen(command, cwd=tmp)
         try:
             wait_until(process, api_port, asset,
@@ -241,7 +241,7 @@ keep_blocks=1
         assert not old.exists()
         old.write_bytes(b"obsolete")
         config.write_text(config.read_text().replace("[hascan]\n", "[hascan]\npause=true\n")
-                          + "\n[hascan.receipt_cache]\nenable=false\n")
+                          + "\n[hascan.receipt_cache]\ndisable=true\n")
         process = subprocess.Popen(command, cwd=tmp)
         try:
             wait_until(process, api_port, f"/v1/query/receipt/block?height={stable}",
@@ -255,7 +255,7 @@ keep_blocks=1
 
         # Eviction must follow the node's read floor, even when the old block
         # is still in the LRU and its canonical hash did not change.
-        config.write_text(defaults.replace("./chain", "./window-chain").replace("./scan", "./window-scan")
+        config.write_text(defaults.replace(f"{tmp}/chain", f"{tmp}/window-chain").replace(f"{tmp}/scan", f"{tmp}/window-scan")
                           + "\n[receipt]\nkeep_blocks=1\n")
         process = subprocess.Popen(command, cwd=tmp)
         try:
