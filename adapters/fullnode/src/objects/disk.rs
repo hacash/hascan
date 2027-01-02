@@ -632,13 +632,13 @@ impl Index {
                 }
                 fresh.disk = self.disk.take();
                 *self = fresh;
-                eprintln!(
+                sys::notice!(
                     "[hascan] restored object checkpoint height={} in {:?}",
                     self.height,
                     start.elapsed()
                 );
             } else {
-                eprintln!(
+                sys::notice!(
                     "[hascan] incompatible or damaged object checkpoint, rebuilding stable history"
                 );
                 d.forget().map_err(error)?;

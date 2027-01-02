@@ -13,7 +13,10 @@ use hascan_fullnode::{
 };
 use sys::{Ret, ini::Ini};
 
+mod memory;
+
 struct Settings {
+    small_machine: bool,
     memory: bool,
     data_dir: PathBuf,
     synchronous: String,
@@ -26,7 +29,37 @@ struct Settings {
     object_cache: CacheConfig,
     snapshots: SnapshotSettings,
     server: bool,
-    address: SocketAddr,
+    listener: Listener,
+}
+
+#[derive(Clone, Copy)]
+enum Listener {
+    Standalone(SocketAddr),
+    Shared,
+}
+
+fn configure(host: &mut fullnode::FullnodeConfig, settings: &mut Settings) -> sys::Rerr {
+    if settings.server {
+        let api = host.server_config();
+        match settings.listener {
+            Listener::Shared if !api.enable || !api.listen_ip.is_loopback() => {
+                return Err(sys::errf!(
+                    "[hascan.server].mode=shared requires [server] enabled on a loopback address"
+                ));
+            }
+            Listener::Standalone(addr)
+                if api.enable
+                    && api.listen_port == addr.port()
+                    && (api.listen_ip == addr.ip() || api.listen_ip.is_unspecified()) =>
+            {
+                return Err(sys::errf!(
+                    "HTTP listeners overlap: choose a different [hascan.server].listen_port or mode=shared"
+                ));
+            }
+            _ => {}
+        }
+    }
+    memory::apply(host, settings)
 }
 
 fn history_limits(ini: &mut Ini<'_>, name: &'static str, defaults: Limits) -> Ret<Limits> {
@@ -118,11 +151,17 @@ fn parse(ini: &mut Ini<'_>, memory: bool, features: &engine::receipts::Features)
     if port == 0 {
         return Err(section.invalid("listen_port"));
     }
+    let listener = match section.take("mode").unwrap_or("standalone") {
+        "standalone" => Listener::Standalone(SocketAddr::new(ip, port)),
+        "shared" => Listener::Shared,
+        _ => return Err(section.invalid("mode")),
+    };
     section.finish()?;
     if server && memory {
         return Err(sys::errf!("[hascan.server].enable requires file storage"));
     }
     Ok(Settings {
+        small_machine: false,
         memory,
         data_dir,
         synchronous,
@@ -135,7 +174,7 @@ fn parse(ini: &mut Ini<'_>, memory: bool, features: &engine::receipts::Features)
         object_cache,
         snapshots,
         server,
-        address: SocketAddr::new(ip, port),
+        listener,
     })
 }
 
@@ -180,12 +219,15 @@ fn print(settings: &Settings) {
         "\n[hascan.receipt_cache]\ndisable = {}\nmax_memory_mb = {}\nmax_blocks = {}\nttl_seconds = {}\nmax_block_kb = {}",
         !cache.enable, cache.max_memory_mb, cache.max_blocks, cache.ttl_seconds, cache.max_block_kb
     );
-    println!(
-        "\n[hascan.server]\nenable = {}\nlisten_ip = {}\nlisten_port = {}",
-        settings.server,
-        settings.address.ip(),
-        settings.address.port()
-    );
+    println!("\n[hascan.server]\nenable = {}", settings.server);
+    match settings.listener {
+        Listener::Standalone(addr) => println!(
+            "mode = standalone\nlisten_ip = {}\nlisten_port = {}",
+            addr.ip(),
+            addr.port()
+        ),
+        Listener::Shared => println!("mode = shared"),
+    }
 }
 
 fn assemble(mut host: fullnode::FullnodeConfig, settings: Settings) -> Ret<fullnode::Fullnode> {
@@ -212,7 +254,8 @@ fn assemble(mut host: fullnode::FullnodeConfig, settings: Settings) -> Ret<fulln
                 settings.snapshots,
             )
             .map(|scan| {
-                scan.with_catchup(settings.catchup, settings.sparse)
+                scan.with_small_machine(settings.small_machine)
+                    .with_catchup(settings.catchup, settings.sparse)
                     .with_objects(history.clone())
             })
         });
@@ -223,28 +266,40 @@ fn assemble(mut host: fullnode::FullnodeConfig, settings: Settings) -> Ret<fulln
     let mut opened = host.open(app)?;
     if settings.server {
         let reader = opened.node().node.reader().clone();
-        opened = opened.with_service(move |shutdown| {
-            let queries = hascan::server::router(&path, 4, runtime.clone())
-                .map_err(|error| sys::errf!("open hascan query readers: {error}"))?;
-            let queries =
-                queries.with_receipts(LiveReceipts::new(reader.clone(), settings.receipt_cache));
-            let manual = ManualSnapshot {
-                path,
-                reader: reader.clone(),
-                last: Mutex::new(None),
-            };
-            let router = queries
-                .with_objects(move |route, params| objects.live_query(&reader, route, params))
-                .with_snapshot(move || manual.save());
-            let listener = runtime
-                .block_on(runtime.bind(settings.address))
-                .map_err(|error| sys::errf!("bind hascan server: {error}"))?;
-            Ok(async move {
-                hascan::server::serve_loopback(listener, router, shutdown.cancelled())
-                    .await
-                    .map_err(|error| sys::errf!("hascan server: {error}"))
-            })
-        });
+        let queries = hascan::server::router(
+            &path,
+            if settings.small_machine { 2 } else { 4 },
+            runtime.clone(),
+        )
+        .map_err(|error| sys::errf!("open hascan query readers: {error}"))?;
+        let queries =
+            queries.with_receipts(LiveReceipts::new(reader.clone(), settings.receipt_cache));
+        let manual = ManualSnapshot {
+            path,
+            reader: reader.clone(),
+            last: Mutex::new(None),
+        };
+        let router = queries
+            .with_objects(move |route, params| objects.live_query(&reader, route, params))
+            .with_snapshot(move || manual.save());
+        opened = match settings.listener {
+            Listener::Shared => opened.with_routes(move |routes| {
+                routes.mount("/v1/", move |request| {
+                    let router = router.clone();
+                    async move { router.dispatch(request).await }
+                });
+            }),
+            Listener::Standalone(address) => opened.with_service(move |shutdown| {
+                let listener = runtime
+                    .block_on(runtime.bind(address))
+                    .map_err(|error| sys::errf!("bind hascan server: {error}"))?;
+                Ok(async move {
+                    hascan::server::serve_loopback(listener, router, shutdown.cancelled())
+                        .await
+                        .map_err(|error| sys::errf!("hascan server: {error}"))
+                })
+            }),
+        };
     }
     Ok(opened)
 }
@@ -281,7 +336,7 @@ impl ManualSnapshot {
                 snapshot_error(StatusCode::CONFLICT, "snapshot_unavailable")
             }
             Err(e) => {
-                eprintln!("[hascan] manual snapshot: {e}");
+                sys::notice!("[hascan] manual snapshot: {e}");
                 snapshot_error(StatusCode::INTERNAL_SERVER_ERROR, "snapshot_failed")
             }
         }
@@ -307,11 +362,13 @@ fn main() -> ExitCode {
     } else {
         fullnode::Backend::LevelDb
     };
-    fullnode::launch(
+    memory::init_process();
+    fullnode::launch_with_policy(
         "hascan",
         "hascan.config.ini",
         default_backend,
         parse,
+        configure,
         print,
         assemble,
     )

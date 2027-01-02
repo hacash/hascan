@@ -33,6 +33,9 @@ hascan-projection = { path = "../projection" }
 crc32fast = "1"
 zstd-sys = { version = "2", default-features = false }
 
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 tempfile = "3"
 

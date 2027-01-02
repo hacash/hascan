@@ -194,7 +194,7 @@ impl Projector {
                     Ok(value) => actions.push(value),
                     Err(error) => {
                         needs_wire = true;
-                        eprintln!(
+                        sys::notice!(
                             "retained wire for {} at block {} transaction {tx_index} action {action_index}: {error}",
                             action.name(),
                             header.height

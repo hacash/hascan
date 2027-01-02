@@ -222,7 +222,9 @@ fn snapshot_due(saved: Option<u64>, height: u64, interval: u64) -> bool {
 /// Owns the index while scanning the stable chain.
 pub struct Hascan {
     store: Store,
+    index_progress: sys::display::ReplaceableLine,
     batch_blocks: usize,
+    small_machine: bool,
     stop_at: u64,
     complete: bool,
     objects: Option<ObjectHistory>,
@@ -262,7 +264,9 @@ impl Hascan {
             snapshots,
             directory,
             store,
+            index_progress: Default::default(),
             batch_blocks,
+            small_machine: false,
             stop_at,
             complete: false,
             catchup: Catchup::default(),
@@ -270,6 +274,12 @@ impl Hascan {
             sparse: true,
             objects: None,
         })
+    }
+
+    /// Limit projection memory without changing retention or splitting a block.
+    pub fn with_small_machine(mut self, enabled: bool) -> Self {
+        self.small_machine = enabled;
+        self
     }
 
     pub fn with_catchup(mut self, enabled: bool, sparse_snapshots: bool) -> Self {
@@ -292,7 +302,7 @@ impl Hascan {
             match self.store.save_managed_snapshot(dir, genesis, cp) {
                 Err(hascan::StorageError::SnapshotBudget) => {
                     self.catchup.skipped_backup = Some(cp.height);
-                    eprintln!(
+                    sys::notice!(
                         "[hascan] automatic snapshot {} exceeds budget, preserving previous backup",
                         cp.height
                     );
@@ -305,7 +315,7 @@ impl Hascan {
                 .save_snapshot(dir, genesis, cp, true)
                 .map_err(storage_error)?;
         }
-        eprintln!("[hascan] saved snapshot {}", cp.height);
+        sys::notice!("[hascan] saved snapshot {}", cp.height);
         Ok(())
     }
 
@@ -331,15 +341,19 @@ impl Hascan {
         stopping: &dyn Fn() -> bool,
     ) -> sys::Ret<Option<Checkpoint>> {
         let mut last = None;
-        let limits = BatchLimits {
+        let mut limits = BatchLimits {
             max_blocks: self.batch_blocks,
             ..BatchLimits::default()
         };
+        if self.small_machine {
+            limits.max_items = 1024;
+        }
         let mut indexer =
             hascan::Indexer::new(source, &mut self.store, hascan::IndexPolicy::default())
                 .with_batch_limits(limits);
-        if bulk {
-            indexer = indexer.with_batch_budget(8 << 20, Duration::from_millis(250));
+        if self.small_machine || bulk {
+            let bytes = if self.small_machine { 2 << 20 } else { 8 << 20 };
+            indexer = indexer.with_batch_budget(bytes, Duration::from_millis(250));
         }
         let report = indexer
             .run_controlled(|report| {
@@ -347,10 +361,10 @@ impl Hascan {
                     && report.blocks_scanned > 0
                     && last != Some(checkpoint.height)
                 {
-                    eprintln!(
+                    self.index_progress.update(format_args!(
                         "[hascan] indexed height={} target={}",
                         checkpoint.height, report.stable_tip.height
-                    );
+                    ));
                     last = Some(checkpoint.height);
                 }
                 !stopping()
@@ -408,6 +422,13 @@ impl chain::Indexer<MainnetChain> for Hascan {
         }
         self.publish_rank(blocks, stopping)?;
         self.catchup.pending = false;
+        // The burst's decoded blocks and temporary projections are now gone.
+        // Ask glibc to release free arena pages once on idle, never per block.
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        // SAFETY: malloc_trim is thread-safe and takes no pointers.
+        unsafe {
+            libc::malloc_trim(0);
+        }
         Ok(())
     }
 
@@ -436,10 +457,10 @@ impl chain::Indexer<MainnetChain> for Hascan {
                 self.store
                     .restore_snapshot(dir, stable_hash(blocks, 0)?, target)
                     .map_err(storage_error)?;
-                eprintln!("[hascan] restored snapshot {height}");
+                sys::notice!("[hascan] restored snapshot {height}");
             }
             self.complete = true;
-            eprintln!("[hascan] scanning paused");
+            sys::notice!("[hascan] scanning paused");
             return Ok(());
         }
         let target = if self.stop_at == 0 {

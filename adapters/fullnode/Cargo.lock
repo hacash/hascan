@@ -971,6 +971,7 @@ dependencies = [
  "hascan",
  "hascan-projection",
  "http1",
+ "libc",
  "mainnet",
  "serde_json",
  "sys",

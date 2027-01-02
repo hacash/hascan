@@ -3,6 +3,7 @@ import configparser
 import contextlib
 import http.client
 import json
+import os
 from pathlib import Path
 import socket
 import subprocess
@@ -94,7 +95,56 @@ max_blocks=350
         assert result.returncode and "requires [receipt.collect]" in result.stderr
 
 
-def check(binary):
+def check_memory_profiles(binary, tmp):
+    path = Path(tmp) / "profiles.ini"
+    large = """[database]
+data_dir=./chain
+small_machine=false
+[p2p]
+sync_window=3
+sync_max_blocks=10000
+sync_max_bytes=20971520
+serve_max_blocks=10000
+serve_max_bytes=20971520
+[hascan]
+scan_batch_blocks=200
+[hascan.receipt_cache]
+max_memory_mb=0
+"""
+
+    def effective(text, small):
+        path.write_text(text)
+        env = dict(os.environ, HACASH_DB_SMALL_MACHINE=str(small).lower())
+        output = subprocess.check_output([binary, "--config", path, "--print-config"],
+                                         env=env, cwd=tmp, text=True)
+        ini = configparser.ConfigParser(interpolation=None)
+        ini.read_string(output)
+        return ini
+
+    for small, blocks, size, batch in [(False, 512, 3 << 20, 200), (True, 192, (1 << 20) + 100, 128)]:
+        ini = effective(large, small)
+        assert ini.getboolean("database", "small_machine") == small
+        assert ini.getint("p2p", "sync_window") == 1
+        for prefix in ("sync", "serve"):
+            assert ini.getint("p2p", prefix + "_max_blocks") == blocks
+            assert ini.getint("p2p", prefix + "_max_bytes") == size
+        assert ini.getint("hascan", "scan_batch_blocks") == batch
+        if small:
+            assert ini.getint("hascan.receipt_cache", "max_memory_mb") == 8
+            assert ini.getint("hascan.object_cache", "max_cache_bytes") == 1 << 20
+
+    strict = large.replace("=10000", "=17").replace("=200\n", "=25\n").replace("mb=0", "mb=2")
+    ini = effective(strict, True)
+    assert ini.getint("hascan", "scan_batch_blocks") == 25
+    assert ini.getint("p2p", "sync_max_blocks") == 17
+    assert ini.getint("hascan.receipt_cache", "max_memory_mb") == 2
+    for bad in (large.replace("window=3", "window=9"), large.replace("20971520", "65536")):
+        path.write_text(bad)
+        assert subprocess.run([binary, "--config", path, "--check-config"],
+                              cwd=tmp, capture_output=True).returncode != 0
+
+
+def check(binary, shared=False):
     with tempfile.TemporaryDirectory() as tmp:
         with socket.socket() as node, socket.socket() as api:
             node.bind(("127.0.0.1", 0))
@@ -119,13 +169,38 @@ data_dir={tmp}/scan
 enable=true
 listen_port={api_port}
 """)
+        # Keep a dormant standalone port in shared mode so switching modes
+        # only requires editing one setting. Legacy INIs omit mode entirely.
+        standalone = config.read_text()
+        if shared:
+            config.write_text(standalone.replace("[hascan.server]", "[hascan.server]\nmode=shared"))
+            dedicated_port, api_port = api_port, node_port
         command = [binary, "--config", config]
         printed = subprocess.check_output([*command, "--print-config"], cwd=tmp, text=True)
+        effective = configparser.ConfigParser(interpolation=None)
+        effective.read_string(printed)
+        assert effective["hascan.server"]["mode"] == ("shared" if shared else "standalone")
+        if shared:
+            assert "listen_port" not in effective["hascan.server"]
+            rejected_config = Path(tmp) / "rejected.ini"
+            for bad in (
+                config.read_text().replace("mode=shared", "mode=unknown"),
+                config.read_text().replace("[server]\nenable=true", "[server]\nenable=false"),
+                config.read_text().replace("listen_ip=127.0.0.1", "listen_ip=0.0.0.0"),
+                standalone.replace(f"listen_port={dedicated_port}", f"listen_port={node_port}"),
+            ):
+                rejected_config.write_text(bad)
+                result = subprocess.run([binary, "--config", rejected_config, "--check-config"],
+                                        capture_output=True, text=True, timeout=10)
+                assert result.returncode and "hascan.server" in result.stderr, result
         check_receipt_defaults(binary, tmp, printed)
+        check_memory_profiles(binary, tmp)
         deployment = Path(__file__).resolve().parents[3] / "config/hascan.config.ini"
         selected = deployment.read_text().split("[receipt.collect]", 1)[1].split("[hascan]", 1)[0]
         defaults = config.read_text() + "\n[receipt.collect]" + selected
         defaults += "\n[hascan.diamond_history]\nenable=true\n[hascan.asset_history]\nenable=true\n"
+        if shared:
+            defaults = defaults.replace("[database]\n", "[database]\nsmall_machine=true\n")
         config.write_text(defaults)
         assert "[hascan.object_cache]" in printed
         assert "receipt_rescan_from" not in printed
@@ -141,6 +216,21 @@ listen_port={api_port}
         process = subprocess.Popen(command, cwd=tmp)
         try:
             wait_until(process, node_port, "/status", lambda r: r["ret"] == 0)
+            assert query(node_port, "/v2/status")["ret"] == 0
+            if shared:
+                with socket.socket() as unused:
+                    unused.bind(("127.0.0.1", dedicated_port))
+                assert query(node_port, "/v10/status")["code"] == "route_not_found"
+            else:
+                assert query(node_port, "/v1/status")["code"] == "route_not_found"
+            with contextlib.closing(http.client.HTTPConnection("127.0.0.1", api_port, timeout=10)) as conn:
+                conn.request("HEAD", "/v1/status")
+                response = conn.getresponse()
+                assert response.status == 200 and not response.read()
+                conn.request("POST", "/v1/status", body=b"")
+                response = conn.getresponse()
+                assert response.status == 405 and "GET" in response.getheader("Allow")
+                response.read()
             caps = query(node_port, "/capabilities")
             assert not caps["block_miner"] and not caps["diamond_miner"]
             routes = {item["path"] for item in caps["routes"]}
@@ -204,6 +294,10 @@ listen_port={api_port}
 
         # A second host process must recover the same checkpoint without
         # rewriting it. The temporary prune must not survive the restart.
+        if shared:
+            # A change in the HTTP transport must also preserve the same index.
+            config.write_text(defaults.replace("mode=shared", "mode=standalone"))
+            api_port = dedicated_port
         cache_dir = Path(tmp) / "scan" / "objects-v3"
         manifest = cache_dir / "current"
         saved = manifest.stat().st_mtime_ns
@@ -219,6 +313,8 @@ listen_port={api_port}
                 process.terminate()
             _, logs = process.communicate(timeout=10)
         assert f"restored object checkpoint height={stable}".encode() in logs, logs
+        if shared:
+            api_port = node_port
         # Restart at an existing SQLite checkpoint. The in-memory prune
         # request expires, while INI cuts and independent windows are applied.
         config.write_text(defaults.replace("[hascan.asset_history]", "[hascan.asset_history]\nprune_through=2")
@@ -281,5 +377,6 @@ if __name__ == "__main__":
     if len(sys.argv) < 2:
         sys.exit("usage: host.py HASCAN_BINARY [BINARY ...]")
     for path in sys.argv[1:]:
-        check(Path(path).resolve())
+        for shared in (False, True):
+            check(Path(path).resolve(), shared)
         print(f"{path} passed node and index checks")

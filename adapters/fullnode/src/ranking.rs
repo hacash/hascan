@@ -21,7 +21,7 @@ pub(super) fn publish(
         hash: *tip.block_hash.as_array(),
     };
     if anchor.height < head.height {
-        eprintln!(
+        sys::notice!(
             "[hascan] skipping rankings at stable height {} for index ending at {}",
             head.height, anchor.height
         );

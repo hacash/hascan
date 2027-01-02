@@ -24,11 +24,26 @@ The integrated host serves [HACD history and issued asset analysis](docs/objects
 
 ## Scanning mainnet and starting the query service
 
-The production entry point is [hascan](adapters/fullnode/src/main.rs). The full node provides the node API through `[server]`, and Hascan provides index queries and manual snapshots on a loopback address through `[hascan.server]`. They are enabled separately, with default ports 8081 and 18082. The Explorer deployment sets the node API to 8082.
+The production entry point is [hascan](adapters/fullnode/src/main.rs). Enable the node API in `[server]` and index queries in `[hascan.server]`. Existing INIs default to `mode = standalone`, with a separate loopback listener on port 18082. For a single local listener, use the following configuration and point both Explorer upstream URLs at `http://127.0.0.1:8082`.
+
+```ini
+[server]
+enable = true
+listen_ip = 127.0.0.1
+listen_port = 8082
+
+[hascan.server]
+enable = true
+mode = shared
+```
+
+Shared mode mounts the Hascan `/v1/` namespace on the node's route table. Node routes such as `/status` and `/v2/status` are unchanged. The index status, queries, snapshot and prune operations use the same paths and HTTP responses in both modes. Keep these endpoints local. Shared mode requires an enabled loopback node listener. The dedicated listen settings only apply in standalone mode. Check the effective mode with `--print-config` and validate it with `--check-config`.
 
 Hascan and fullnode collect no [stable block receipts](docs/receipts/README.md) by default. Select each category explicitly. The deployment file enables all 15 categories, both history indexes and `[chain]` options `recent_blocks`, `average_fee_purity` and `diamond_form`. Set `diamond_form=true` for previously indexed stores. Its initial value is fixed for the lifetime of the state database. An enabled history requires its receipt categories at startup. Historical gaps require separate replay. The integrated server reads receipts from the node on demand and shares a bounded memory cache across block and transaction queries. Only the declaration index uses SQLite. Standalone `hascan-query` has no live receipt source.
 
 For a new installation, copy [the deployment file](config/hascan.config.ini) to `hascan.config.ini`. The deployment connects to the local upstream at `127.0.0.1:3337` with peer discovery and cached peer reconnection disabled. It listens on loopback for P2P on port 3338, the full node API on 8082 and the Hascan API on 18082. All relative paths in INI files, command arguments and environment overrides resolve beside the executable. Use absolute paths to retain data stored elsewhere. Use a separate node database from the upstream.
+
+For a memory-constrained host, set `small_machine = true` in `[database]` and run `hascan --print-config` to verify the effective values. The integrated CLI caps block downloads and replies even with older, larger INI values. Existing data directories and receipt selections can stay in place. See [memory budgets](docs/catchup/README.md) and [Linux monitoring](tools/hostwatch/README.md).
 
 For upgrades, rebuild your configuration from these templates. Omit the old Hascan and receipt master switches. Set `disable_catchup=true` to disable catch-up scheduling or `catchup_exact_snapshots=true` for exact intervals. Use `disable=true` in either cache section to disable that cache.
 

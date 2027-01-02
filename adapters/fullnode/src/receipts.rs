@@ -207,7 +207,7 @@ impl LiveReceipts {
 }
 
 fn read_error(error: sys::Error) -> ReceiptError {
-    eprintln!("[hascan] receipt read: {error}");
+    sys::notice!("[hascan] receipt read: {error}");
     ReceiptError::Read
 }
 

@@ -4,6 +4,8 @@
 # Use true or false for flags. Duplicate or unknown keys and sections are errors.
 [database]
 data_dir = ./hascan_mainnet_data
+# Enable the smaller download, SQLite, database and reader budgets.
+# Effective values include HACASH_DB_SMALL_MACHINE. Check with --print-config.
 small_machine = false
 # Asynchronous redb writes since the last durable commit may be lost on a crash.
 sync = false
@@ -19,16 +21,18 @@ outbound_only = false
 # Ports must be 1 to 65535. Use outbound_only for outbound connections only.
 listen_ip = 0.0.0.0
 listen_port = 3337
-# Effective window is min(sync_window, max(2, block_queue_cap)).
+# The integrated host permits one download at a time. Smaller user limits win.
+# Normal mode caps both range directions at 512 blocks and 3 MiB.
+# small_machine caps both at 192 blocks and one maximum block plus framing.
 block_queue_cap = 8
-# Window 1–8. Block counts must be positive. Legacy sessions cap batches at 10000 blocks.
+# Block counts must be positive.
 # Mainnet payload must fit one maximum-size legal block. Smaller values would prevent syncing some blocks.
-sync_window = 3
-sync_max_blocks = 10000
-sync_max_bytes = 20971520
+sync_window = 1
+sync_max_blocks = 512
+sync_max_bytes = 3145728
 # Independent response limits. Byte budgets only count raw block data.
-serve_max_blocks = 10000
-serve_max_bytes = 20971520
+serve_max_blocks = 512
+serve_max_bytes = 3145728
 # Mainnet bootstrap peers. To clear the list, replace this line with boot_nodes = "".
 boot_nodes = 182.92.163.225:3337,3.145.123.7:3337,54.219.80.127:3337
 node_name =
@@ -128,6 +132,7 @@ inscription = false
 data_dir = ./hacash_scan_data
 synchronous = NORMAL
 # A hard ceiling per SQLite transaction. Item, byte and time limits can split it earlier.
+# small_machine also caps a batch at 128 blocks, 1024 items and an estimated 2 MiB.
 scan_batch_blocks = 200
 # By default merge bulk notifications and defer expensive publications until quiet or drain.
 disable_catchup = false
@@ -143,7 +148,7 @@ restore_snapshot = 0
 # Set disable=true here to use the original volatile object histories.
 # The long-scan interval remains an upper bound. Catch-up also checkpoints
 # at 4096 blocks or 30 seconds and flushes the tail on idle or graceful drain.
-# Zero removes the user cap. Hard limits are 1 GiB disk, 64 MiB cache and
+# Zero removes the user cap. Hard limits are 1 GiB disk, 64 MiB cache (1 MiB on small_machine) and
 # 512 KiB pending (also limited to a quarter of the disk budget).
 [hascan.object_cache]
 disable = false
@@ -176,7 +181,8 @@ max_bytes = 8388608
 [hascan.holders]
 max_pairs = 100000
 
-# Zero removes each capacity or TTL limit. Use disable=true to turn off caching.
+# Zero removes the user limit. small_machine still caps the cache at 8 MiB.
+# Use disable=true to turn off caching.
 [hascan.receipt_cache]
 disable = false
 max_memory_mb = 32
@@ -186,6 +192,8 @@ max_block_kb = 4096
 
 # Hascan index and live receipt API used by Explorer.
 [hascan.server]
+# shared mounts /v1/ on the enabled loopback [server] and ignores the dedicated bind.
+mode = standalone
 enable = false
 listen_ip = 127.0.0.1
 listen_port = 18082
